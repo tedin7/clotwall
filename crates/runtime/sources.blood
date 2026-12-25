@@ -1,0 +1,703 @@
+namespace cw_runtime;
+
+/// Maximum pending bytes kept per log stream before flushing/truncating an unterminated line.
+/// Bounds RAM strictly against malicious or runaway log sources that omit `\n`.
+priv const MAX_LINE_BYTES: u64 = 65536u64;
+
+/// Maximum bytes read from a single tailed file per `poll` call (256 KiB).
+priv const FILE_READ_CHUNK_BYTES: u64 = 262144u64;
+
+/// Delay (in seconds) before respawning a dead or failed `journalctl` subprocess.
+priv const JOURNAL_RETRY_DELAY_S: u64 = 2u64;
+
+/// Extra non-blocking stdout drains performed per active `journalctl` source after the first
+/// chunk arrives, so bursts are ingested promptly without letting one jail starve others.
+priv const JOURNAL_MAX_BURST_READS: u64 = 15u64;
+
+/// Number of base arguments emitted by `build_journalctl_args` before unit/comm filters.
+priv const JOURNAL_BASE_ARGS_LEN: u64 = 6u64;
+
+/// Maximum idle sleep per `LogSources.poll` call when no live `journalctl` child blocked
+/// on stdout (200 ms), preventing CPU busy-spins on `.File`-only jails or restart backoff.
+priv const MAX_POLL_SLEEP_NS: u64 = 200_000_000u64;
+
+/// A single decoded log line tagged with the jail that ingested it.
+pub struct LogLine {
+    pub jail: str,
+    pub line: str,
+}
+
+/// One streaming `journalctl -f` child bound to a `.Journald` jail.
+/// Linear via `child` (`Option<std.sys.IoChild>`): always disposed via `IoChild.abort`.
+priv linear struct JournalSource {
+    jail: str,
+    args: Vec<str>,
+    child: std.Option<std.sys.IoChild>,
+    pending: std.bytes.Bytes,
+    next_retry_s: u64,
+}
+
+/// Polling tail state for a single `.File` jail.
+priv struct FileTailer {
+    jail: str,
+    path: str,
+    offset: u64,
+    last_size: u64,
+    file_id: std.Option<std.sys.FileId>,
+    pending: std.bytes.Bytes,
+}
+
+/// Owns all active log ingestion sources (streaming `journalctl` children and file tailers).
+/// Must be consumed via `LogSources.close` so zero `journalctl` child processes leak.
+pub linear struct LogSources {
+    journals: Vec<JournalSource>,
+    files: Vec<FileTailer>,
+}
+
+/// Build `journalctl` CLI arguments for `jail`.
+///
+/// Always passes `-f -n 0 --no-pager -o short-iso`. When `jail.journal_units` contains any
+/// non-empty unit, emits `-u <unit>` for each (matching both Debian 13 `ssh.service` and
+/// Ubuntu 24.04 `sshd.service` in a single `journalctl` process); otherwise emits `_COMM=<comm>`
+/// match arguments from `jail.journal_comms`.
+pub fn build_journalctl_args(jail: cw_core.JailConfig) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("-f")
+    args.push("-n")
+    args.push("0")
+    args.push("--no-pager")
+    args.push("-o")
+    args.push("short-iso")
+
+    let added_unit: bool = false
+    for i in 0u64..jail.journal_units.len() {
+        let u: str = jail.journal_units[i]
+        if u.len > 0u64 {
+            args.push("-u")
+            args.push(u.clone())
+            added_unit = true
+        }
+    }
+
+    if !added_unit {
+        for j in 0u64..jail.journal_comms.len() {
+            let c: str = jail.journal_comms[j]
+            if c.len > 0u64 {
+                let match_arg: str = "_COMM="
+                match_arg.push(c)
+                args.push(match_arg)
+            }
+        }
+    }
+
+    args
+}
+
+/// Split complete `\n`-terminated lines out of `buf` (stripping trailing `\r`), decoding each
+/// line as lossy UTF-8 and retaining any unfinished tail bytes in `buf`.
+///
+/// Caps the pending buffer at `max_line_bytes` (defaulting to `65536` when `0` is passed):
+/// - Complete lines longer than `cap` are truncated to `cap` bytes while consuming past `\n`.
+/// - Unterminated buffers longer than `cap` are flushed in `cap`-byte chunks so the retained
+///   tail in `buf` is strictly `<= cap`.
+pub fn extract_complete_lines(mut buf: std.bytes.Bytes, max_line_bytes: u64) -> Vec<str> {
+    let cap: u64 = if max_line_bytes == 0u64 { MAX_LINE_BYTES } else { max_line_bytes }
+    let out: Vec<str> = Vec.new()
+    let consumed: u64 = {
+        let view: [u8] = buf.view_of()
+        let total: u64 = view.len
+        let start: u64 = 0u64
+        while start < total {
+            let found: bool = false
+            let nl: u64 = start
+            let scan: u64 = start
+            while scan < total {
+                if view[scan] == 10u8 {
+                    found = true
+                    nl = scan
+                    break
+                }
+                scan = scan + 1u64
+            }
+            if found {
+                let raw_end: u64 = if nl > start && view[nl - 1u64] == 13u8 {
+                    nl - 1u64
+                } else {
+                    nl
+                }
+                let emit_end: u64 = if raw_end - start > cap {
+                    start + cap
+                } else {
+                    raw_end
+                }
+                out.push(std.text.from_utf8_lossy(view[start..emit_end]))
+                start = nl + 1u64
+            } else if total - start > cap {
+                let chunk_end: u64 = start + cap
+                let emit_end: u64 = if view[chunk_end - 1u64] == 13u8 {
+                    chunk_end - 1u64
+                } else {
+                    chunk_end
+                }
+                out.push(std.text.from_utf8_lossy(view[start..emit_end]))
+                start = chunk_end
+            } else {
+                break
+            }
+        }
+        start
+    }
+    if consumed > 0u64 {
+        buf.consume(consumed)
+    }
+    out
+}
+
+priv fn emit_extracted_lines(jail: str, mut pending: std.bytes.Bytes, mut out: Vec<LogLine>) {
+    let lines: Vec<str> = extract_complete_lines(mut pending, MAX_LINE_BYTES)
+    for i in 0u64..lines.len() {
+        out.push(LogLine { jail: jail.clone(), line: lines[i].clone() })
+    }
+}
+
+priv fn is_benign_read_error(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.TimedOut => true,
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn spawn_journalctl(args: Vec<str>) -> std.Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("journalctl")
+    for i in 0u64..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match move spawned {
+        Result.Ok { value } => std.Option.Some { value },
+        Result.Err { .. } => std.Option.None,
+    }
+}
+
+priv fn close_journal_source(move js: JournalSource) needs { std.sys.Process } {
+    let JournalSource { jail: _, args: _, child, pending: _, next_retry_s: _ } = move js
+    match move child {
+        std.Option.Some { value } => std.sys.IoChild.abort(move value),
+        std.Option.None => (),
+    }
+}
+
+priv fn drain_empty_journal_vec(move v: Vec<JournalSource>) needs { std.sys.Process } {
+    match Vec.into_empty<JournalSource>(move v) {
+        Result.Ok { .. } => (),
+        Result.Err { error } => {
+            Vec.drain_with<JournalSource>(move error, |move js: JournalSource| {
+                close_journal_source(move js)
+            })
+        },
+    }
+}
+
+priv fn poll_journal_source(
+    move js: JournalSource,
+    slice_ns: u64,
+    now_s: u64,
+    mut out: Vec<LogLine>,
+    mut waited: bool,
+) -> JournalSource needs { std.sys.Process } {
+    let JournalSource { jail, args, child, pending, next_retry_s } = move js
+    match move child {
+        std.Option.None => {
+            if now_s >= next_retry_s {
+                let started: std.Option<std.sys.IoChild> = spawn_journalctl(args)
+                let alive: bool = started.is_some()
+                if alive {
+                    pending.clear()
+                }
+                let retry: u64 = if alive { 0u64 } else { now_s + JOURNAL_RETRY_DELAY_S }
+                JournalSource { jail, args, child: started, pending, next_retry_s: retry }
+            } else {
+                JournalSource { jail, args, child: std.Option.None, pending, next_retry_s }
+            }
+        },
+        std.Option.Some { value } => {
+            let proc: std.sys.IoChild = move value
+            let dead: bool = false
+            let got_bytes: bool = false
+
+            let first: Result<u64, std.sys.IoError> = try {
+                Result.Ok(proc.read_stdout_within(mut pending, slice_ns)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match first {
+                Result.Ok { value: n } => {
+                    if n == 0u64 {
+                        dead = true
+                    } else {
+                        got_bytes = true
+                        emit_extracted_lines(jail, mut pending, mut out)
+                    }
+                },
+                Result.Err { error } => {
+                    if !is_benign_read_error(error) {
+                        dead = true
+                    }
+                },
+            }
+            if slice_ns > 0u64 && !dead {
+                waited = true
+            }
+
+            if !dead && got_bytes {
+                let burst: u64 = 0u64
+                while burst < JOURNAL_MAX_BURST_READS && !dead {
+                    if pending.len() >= MAX_LINE_BYTES {
+                        break
+                    }
+                    let extra: Result<u64, std.sys.IoError> = try {
+                        Result.Ok(proc.read_stdout_within(mut pending, 0u64)?)
+                    } catch {
+                        e => Result.Err(e),
+                    }
+                    match extra {
+                        Result.Ok { value: n } => {
+                            if n == 0u64 {
+                                dead = true
+                            } else {
+                                emit_extracted_lines(jail, mut pending, mut out)
+                            }
+                        },
+                        Result.Err { error } => {
+                            if !is_benign_read_error(error) {
+                                dead = true
+                            }
+                            break
+                        },
+                    }
+                    burst = burst + 1u64
+                }
+            }
+
+            if dead {
+                std.sys.IoChild.abort(move proc)
+                pending.clear()
+                JournalSource {
+                    jail,
+                    args,
+                    child: std.Option.None,
+                    pending,
+                    next_retry_s: now_s + JOURNAL_RETRY_DELAY_S,
+                }
+            } else {
+                JournalSource {
+                    jail,
+                    args,
+                    child: std.Option.Some { value: proc },
+                    pending,
+                    next_retry_s: 0u64,
+                }
+            }
+        },
+    }
+}
+
+/// Open a `FileTailer` positioned at EOF so daemon startup does not re-ban historical entries.
+priv fn FileTailer.open(jail: str, path: str) -> FileTailer needs { std.sys.Fs } {
+    let ft: FileTailer = FileTailer {
+        jail: jail.clone(),
+        path: path.clone(),
+        offset: 0u64,
+        last_size: 0u64,
+        file_id: std.Option.None,
+        pending: std.bytes.Bytes.new(),
+    }
+    if path.len == 0u64 {
+        return ft
+    }
+    let _ = try init_file_tailer_eof(mut ft)
+    ft
+}
+
+priv fn init_file_tailer_eof(mut ft: FileTailer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(ft.path, std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    if st.kind == std.sys.FileKind.File {
+        ft.offset = st.len
+        ft.last_size = st.len
+        ft.file_id = st.file_id()
+    }
+}
+
+/// Poll `ft` for newly appended bytes, recovering cleanly after truncation or inode rotation.
+priv fn FileTailer.poll_into(mut ft: FileTailer, mut out: Vec<LogLine>) needs { std.sys.Fs } {
+    if ft.path.len == 0u64 {
+        return
+    }
+    let _ = try tail_read_open(mut ft, mut out)
+}
+
+priv fn tail_read_open(mut ft: FileTailer, mut out: Vec<LogLine>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(ft.path, std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind == std.sys.FileKind.File) {
+        return
+    }
+    let cur_id: std.Option<std.sys.FileId> = st.file_id()
+    let id_changed: bool = match ft.file_id {
+        std.Option.Some { value: prev } => match cur_id {
+            std.Option.Some { value: now_id } => !(prev == now_id),
+            std.Option.None => false,
+        },
+        std.Option.None => false,
+    }
+    if id_changed || st.len < ft.offset {
+        ft.offset = 0u64
+        ft.pending.clear()
+    }
+    ft.file_id = cur_id
+    ft.last_size = st.len
+    if st.len > ft.offset {
+        let avail: u64 = st.len - ft.offset
+        let want: u64 = if avail > FILE_READ_CHUNK_BYTES {
+            FILE_READ_CHUNK_BYTES
+        } else {
+            avail
+        }
+        let n: u64 = std.sys.Fs.read_at(fd, ft.offset, want, mut ft.pending)?
+        ft.offset = ft.offset + n
+        if n > 0u64 {
+            emit_extracted_lines(ft.jail, mut ft.pending, mut out)
+        }
+    }
+}
+
+/// Start log ingestion for all enabled jails.
+///
+/// - `.Journald` jails spawn a single `journalctl -f -n 0 --no-pager -o short-iso` child when at
+///   least one unit or `_COMM` filter is configured (skipping empty unfiltered jails). If spawning
+///   fails, the source stays registered and retries after `JOURNAL_RETRY_DELAY_S` once polled.
+/// - `.File` jails attach a `FileTailer` positioned at current EOF.
+pub fn LogSources.start(jails: Vec<cw_core.JailConfig>) -> LogSources needs { std.sys.Process, std.sys.Fs } {
+    let journals: Vec<JournalSource> = Vec.new_linear<JournalSource>()
+    let files: Vec<FileTailer> = Vec.new()
+
+    for i in 0u64..jails.len() {
+        let jail: cw_core.JailConfig = jails[i]
+        if !jail.enabled {
+            continue
+        }
+        match jail.source {
+            cw_core.SourceKind.Journald => {
+                let args: Vec<str> = build_journalctl_args(jail)
+                if args.len() <= JOURNAL_BASE_ARGS_LEN {
+                    continue
+                }
+                let child: std.Option<std.sys.IoChild> = spawn_journalctl(args)
+                journals.push_linear(JournalSource {
+                    jail: jail.name.clone(),
+                    args,
+                    child,
+                    pending: std.bytes.Bytes.new(),
+                    next_retry_s: 0u64,
+                })
+            },
+            cw_core.SourceKind.File => {
+                if jail.logpath.len > 0u64 {
+                    files.push(FileTailer.open(jail.name, jail.logpath))
+                }
+            },
+        }
+    }
+
+    LogSources { journals, files }
+}
+
+/// Poll every active journald stream (dividing `timeout_ns` evenly across sources) and every
+/// file tailer, returning all newly completed log lines. When no live `journalctl` child
+/// waited on stdout and no lines were produced, sleeps for `timeout_ns` (capped at 200 ms) so
+/// `.File`-only jails and `journalctl` restart backoff never busy-spin CPU.
+pub fn LogSources.poll(mut src: LogSources, timeout_ns: u64, now_s: u64) -> Vec<LogLine> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<LogLine> = Vec.new()
+    let jcount: u64 = src.journals.len_linear()
+    let slice_ns: u64 = if jcount > 0u64 { timeout_ns / jcount } else { 0u64 }
+    let waited: bool = false
+
+    // Pop each linear JournalSource into a temporary Vec while polling, then pop back to
+    // preserve original order without requiring mut indexing or mem.replace on linear elements.
+    let tmp: Vec<JournalSource> = Vec.new_linear<JournalSource>()
+    while !src.journals.is_empty_linear() {
+        match (try src.journals.pop_linear()) {
+            Result.Ok { value } => {
+                let updated: JournalSource = poll_journal_source(move value, slice_ns, now_s, mut out, mut waited)
+                tmp.push_linear(move updated)
+            },
+            Result.Err { .. } => break,
+        }
+    }
+    while !tmp.is_empty_linear() {
+        match (try tmp.pop_linear()) {
+            Result.Ok { value } => src.journals.push_linear(move value),
+            Result.Err { .. } => break,
+        }
+    }
+    drain_empty_journal_vec(move tmp)
+
+    for i in 0u64..src.files.len() {
+        FileTailer.poll_into(mut src.files[i], mut out)
+    }
+
+    if !waited && timeout_ns > 0u64 && out.len() == 0u64 {
+        let sleep_ns: u64 = if timeout_ns > MAX_POLL_SLEEP_NS {
+            MAX_POLL_SLEEP_NS
+        } else {
+            timeout_ns
+        }
+        std.sys.Clock.sleep(std.time.nanos(sleep_ns))
+    }
+
+    out
+}
+
+/// Abort all running `journalctl` subprocesses cleanly and release `src`.
+pub fn LogSources.close(move src: LogSources) needs { std.sys.Process } {
+    let LogSources { journals, files: _ } = move src
+    Vec.drain_with<JournalSource>(move journals, |move js: JournalSource| {
+        close_journal_source(move js)
+    })
+}
+
+/// Read an entire log file into lossy UTF-8 lines (for `clotwall test-filter` and offline replay).
+pub fn read_file_lines(path: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let raw: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read(path)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match move raw {
+        Result.Err { error } => {
+            let msg: str = ""
+            error.show(mut msg)
+            Result.Err { error: msg }
+        },
+        Result.Ok { value } => {
+            let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move value)
+            let lines: Vec<str> = extract_complete_lines(mut bytes, MAX_LINE_BYTES)
+            if !bytes.is_empty() {
+                lines.push(std.text.from_utf8_lossy(bytes.view_of()))
+            }
+            Result.Ok { value: lines }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+test "cw_sources_build_journalctl_args_debian_and_ubuntu_units" {
+    let jail: cw_core.JailConfig = cw_core.default_jail_config("sshd")
+    jail.journal_units.push("ssh.service")
+    jail.journal_units.push("sshd.service")
+    jail.journal_comms.push("sshd")
+    jail.journal_comms.push("sshd-session")
+
+    let args: Vec<str> = build_journalctl_args(jail)
+    assert args.len() == 10u64
+    assert args[0u64] == "-f"
+    assert args[1u64] == "-n"
+    assert args[2u64] == "0"
+    assert args[3u64] == "--no-pager"
+    assert args[4u64] == "-o"
+    assert args[5u64] == "short-iso"
+    assert args[6u64] == "-u"
+    assert args[7u64] == "ssh.service"
+    assert args[8u64] == "-u"
+    assert args[9u64] == "sshd.service"
+}
+
+test "cw_sources_build_journalctl_args_comm_only" {
+    let jail: cw_core.JailConfig = cw_core.default_jail_config("nginx-http-auth")
+    jail.journal_comms.push("nginx")
+    jail.journal_comms.push("")
+    jail.journal_comms.push("caddy")
+
+    let args: Vec<str> = build_journalctl_args(jail)
+    assert args.len() == 8u64
+    assert args[0u64] == "-f"
+    assert args[5u64] == "short-iso"
+    assert args[6u64] == "_COMM=nginx"
+    assert args[7u64] == "_COMM=caddy"
+}
+
+test "cw_sources_extract_complete_lines_partial_crlf_and_invalid_utf8" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes(std.bytes.of_str("alpha\r\nbeta\n\r\npartial").view_of())
+
+    let lines1: Vec<str> = extract_complete_lines(mut buf, MAX_LINE_BYTES)
+    assert lines1.len() == 3u64
+    assert lines1[0u64] == "alpha"
+    assert lines1[1u64] == "beta"
+    assert lines1[2u64] == ""
+    assert buf.to_str()? == "partial"
+
+    let bad: Vec<u8> = Vec.new()
+    bad.push(0x2du8)
+    bad.push(0xffu8)
+    bad.push(0xfeu8)
+    bad.push(0x6fu8)
+    bad.push(0x6bu8)
+    bad.push(10u8)
+    buf.push_bytes(bad.view_of())
+
+    let lines2: Vec<str> = extract_complete_lines(mut buf, MAX_LINE_BYTES)
+    assert lines2.len() == 1u64
+    assert lines2[0u64].starts_with("partial-")
+    assert lines2[0u64].ends_with("ok")
+    assert buf.is_empty()
+}
+
+test "cw_sources_extract_complete_lines_caps_over_64kib_without_newline" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let big: Vec<u8> = Vec.filled(70000u64, 0x41u8)
+    buf.push_bytes(big.view_of())
+
+    let lines: Vec<str> = extract_complete_lines(mut buf, MAX_LINE_BYTES)
+    assert lines.len() == 1u64
+    assert lines[0u64].len == MAX_LINE_BYTES
+    assert buf.len() == 70000u64 - MAX_LINE_BYTES
+    assert buf.len() <= MAX_LINE_BYTES
+
+    let terminated: std.bytes.Bytes = std.bytes.Bytes.new()
+    let over: Vec<u8> = Vec.filled(66000u64, 0x42u8)
+    over.push(10u8)
+    terminated.push_bytes(over.view_of())
+
+    let lines2: Vec<str> = extract_complete_lines(mut terminated, MAX_LINE_BYTES)
+    assert lines2.len() == 1u64
+    assert lines2[0u64].len == MAX_LINE_BYTES
+    assert terminated.is_empty()
+}
+
+priv fn cw_sources_test_append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+priv fn cw_sources_test_truncate_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+test "cw_sources_file_tailer_appends_and_recovers_after_copytruncate" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/var/log")?
+        let path: str = "/var/log/auth.log"
+        std.sys.Fs.write(path, std.bytes.of_str("old-line-1\nold-line-2\n"))?
+
+        let ft: FileTailer = FileTailer.open("sshd", path)
+        let out0: Vec<LogLine> = Vec.new()
+        ft.poll_into(mut out0)
+        assert out0.len() == 0u64
+
+        // Append a complete line plus a partial line.
+        cw_sources_test_append(path, "new-line-1\npart-")?
+        let out1: Vec<LogLine> = Vec.new()
+        ft.poll_into(mut out1)
+        assert out1.len() == 1u64
+        assert out1[0u64].jail == "sshd"
+        assert out1[0u64].line == "new-line-1"
+
+        // Complete the partial line.
+        cw_sources_test_append(path, "two\r\n")?
+        let out2: Vec<LogLine> = Vec.new()
+        ft.poll_into(mut out2)
+        assert out2.len() == 1u64
+        assert out2[0u64].line == "part-two"
+
+        // Simulate logrotate copytruncate (same inode, smaller size).
+        cw_sources_test_truncate_write(path, "rotated-1\nrotated-2\n")?
+        let out3: Vec<LogLine> = Vec.new()
+        ft.poll_into(mut out3)
+        assert out3.len() == 2u64
+        assert out3[0u64].line == "rotated-1"
+        assert out3[1u64].line == "rotated-2"
+
+        // Simulate atomic inode replacement (rename rotate).
+        std.sys.Fs.write(path, std.bytes.of_str("new-inode-1\n"))?
+        let out4: Vec<LogLine> = Vec.new()
+        ft.poll_into(mut out4)
+        assert out4.len() == 1u64
+        assert out4[0u64].line == "new-inode-1"
+    }
+}
+
+test "cw_sources_read_file_lines_and_missing_error" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let path: str = "/tmp/sample.log"
+        std.sys.Fs.write(path, std.bytes.of_str("first\r\nsecond\nlast-no-nl"))?
+
+        let ok_res: Result<Vec<str>, str> = read_file_lines(path)
+        match ok_res {
+            Result.Ok { value } => {
+                assert value.len() == 3u64
+                assert value[0u64] == "first"
+                assert value[1u64] == "second"
+                assert value[2u64] == "last-no-nl"
+            },
+            Result.Err { error: _ } => assert false,
+        }
+
+        let err_res: Result<Vec<str>, str> = read_file_lines("/tmp/does-not-exist.log")
+        assert !(err_res.is_ok())
+    }
+}
+
+test "cw_sources_log_sources_file_jail_lifecycle" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/var/log")?
+        let path: str = "/var/log/nginx-auth.log"
+        std.sys.Fs.write(path, std.bytes.of_str("pre-existing\n"))?
+
+        let jail: cw_core.JailConfig = cw_core.default_jail_config("nginx")
+        jail.source = cw_core.SourceKind.File
+        jail.logpath = path.clone()
+        let jails: Vec<cw_core.JailConfig> = Vec.new()
+        jails.push(jail)
+
+        let src: LogSources = LogSources.start(jails)
+        defer LogSources.close(move src)
+        cw_sources_test_append(path, "fresh-hit\n")?
+        let batch: Vec<LogLine> = LogSources.poll(mut src, 0u64, 100u64)
+        assert batch.len() == 1u64
+        assert batch[0u64].jail == "nginx"
+        assert batch[0u64].line == "fresh-hit"
+        assert std.sys.Clock.Test.reading() == 0u64
+
+        let idle1: Vec<LogLine> = LogSources.poll(mut src, 50_000_000u64, 101u64)
+        assert idle1.len() == 0u64
+        assert std.sys.Clock.Test.reading() == 50_000_000u64
+
+        let idle2: Vec<LogLine> = LogSources.poll(mut src, 500_000_000u64, 102u64)
+        assert idle2.len() == 0u64
+        assert std.sys.Clock.Test.reading() == 250_000_000u64
+    }
+}

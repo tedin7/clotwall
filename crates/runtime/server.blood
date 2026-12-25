@@ -1,0 +1,971 @@
+namespace cw_runtime;
+
+/// Administrative command queued by the local HTTP control server.
+pub enum ControlCommand {
+    None,
+    Ban { jail: str, target: str, duration_s: u64 },
+    Unban { jail: str, target: str },
+    Reload,
+}
+
+/// Single-threaded non-blocking HTTP/1.1 control and Prometheus metrics server.
+/// Holds the linear listening socket descriptor and must be closed via `ControlServer.close`.
+pub linear struct ControlServer {
+    priv listener: std.os.Fd,
+    priv bound_port: u16,
+}
+
+priv const MAX_REQ_BYTES: u64 = 4096u64;
+priv const MAX_RESP_BYTES: u64 = 2097152u64;
+priv const DEFAULT_BAN_DURATION_S: u64 = 3600u64;
+priv const CLIENT_IO_DEADLINE_NS: u64 = 150_000_000u64;
+
+priv fn saturating_sub(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        Option.Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        Option.Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        Option.Some(b - 87u8)
+    } else {
+        Option.None
+    }
+}
+
+priv fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    if bs.len != s.len { return false }
+    let i: u64 = 0u64;
+    while i < bs.len {
+        if bs[i] != s.byte(i) { return false }
+        i = i + 1u64;
+    }
+    true
+}
+
+priv fn io_err_str(err: std.sys.IoError) -> str {
+    let out: str = std.text.with_capacity(64u64);
+    std.Show.show(err, mut out);
+    out
+}
+
+/// Appends a Prometheus text exposition format 0.0.4 escaped label value (without quotes).
+/// Escapes `\`, `"`, `\n`, and `\r` per the Prometheus specification.
+priv fn push_prom_escaped(mut b: std.bytes.Bytes, s: str) {
+    let n: u64 = s.len;
+    let i: u64 = 0u64;
+    while i < n {
+        let ch: u8 = s.byte(i);
+        if ch == 92u8 {
+            b.push_str("\\\\");
+        } else if ch == 34u8 {
+            b.push_str("\\\"");
+        } else if ch == 10u8 {
+            b.push_str("\\n");
+        } else if ch == 13u8 {
+            b.push_str("\\r");
+        } else {
+            b.push_byte(ch);
+        }
+        i = i + 1u64;
+    }
+}
+
+/// Appends a JSON string literal (including surrounding quotes), escaping `"`, `\`,
+/// and ASCII control characters `0x00..=0x1F`.
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34u8);
+    let n: u64 = s.len;
+    let i: u64 = 0u64;
+    while i < n {
+        let ch: u8 = s.byte(i);
+        if ch == 34u8 {
+            b.push_str("\\\"");
+        } else if ch == 92u8 {
+            b.push_str("\\\\");
+        } else if ch == 8u8 {
+            b.push_str("\\b");
+        } else if ch == 12u8 {
+            b.push_str("\\f");
+        } else if ch == 10u8 {
+            b.push_str("\\n");
+        } else if ch == 13u8 {
+            b.push_str("\\r");
+        } else if ch == 9u8 {
+            b.push_str("\\t");
+        } else if ch < 32u8 {
+            b.push_str("\\u00");
+            b.push_byte(hex_digit_lower((ch >> 4u8) & 0x0Fu8));
+            b.push_byte(hex_digit_lower(ch & 0x0Fu8));
+        } else {
+            b.push_byte(ch);
+        }
+        i = i + 1u64;
+    }
+    b.push_byte(34u8);
+}
+
+priv fn push_json_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_str(if v { "true" } else { "false" });
+}
+
+/// Formats `snap` in Prometheus text exposition format 0.0.4.
+pub fn render_prometheus_metrics(snap: cw_core.EngineSnapshot) -> str {
+    let uptime_s: u64 = saturating_sub(snap.now_s, snap.started_at_s);
+    let shadow_val: u64 = if snap.shadow_mode { 1u64 } else { 0u64 };
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64 + snap.jails.len() * 384u64);
+
+    b.push_str("# HELP clotwall_up Whether clotwall daemon is running.\n");
+    b.push_str("# TYPE clotwall_up gauge\n");
+    b.push_str("clotwall_up 1\n");
+
+    b.push_str("# HELP clotwall_shadow_mode Whether clotwall is running in shadow mode.\n");
+    b.push_str("# TYPE clotwall_shadow_mode gauge\n");
+    b.push_str("clotwall_shadow_mode ");
+    b.push_u64(shadow_val);
+    b.push_byte(10u8);
+
+    b.push_str("# HELP clotwall_uptime_seconds Seconds since daemon start.\n");
+    b.push_str("# TYPE clotwall_uptime_seconds gauge\n");
+    b.push_str("clotwall_uptime_seconds ");
+    b.push_u64(uptime_s);
+    b.push_byte(10u8);
+
+    b.push_str("# HELP clotwall_lines_processed_total Total log lines processed.\n");
+    b.push_str("# TYPE clotwall_lines_processed_total counter\n");
+    b.push_str("clotwall_lines_processed_total ");
+    b.push_u64(snap.lines_processed);
+    b.push_byte(10u8);
+
+    b.push_str("# HELP clotwall_parse_nanoseconds_total Total nanoseconds spent parsing log lines.\n");
+    b.push_str("# TYPE clotwall_parse_nanoseconds_total counter\n");
+    b.push_str("clotwall_parse_nanoseconds_total ");
+    b.push_u64(snap.parse_time_ns_total);
+    b.push_byte(10u8);
+
+    b.push_str("# HELP clotwall_active_bans Current active bans per jail and kind.\n");
+    b.push_str("# TYPE clotwall_active_bans gauge\n");
+    b.push_str("# HELP clotwall_failures_total Total matched failure events per jail.\n");
+    b.push_str("# TYPE clotwall_failures_total counter\n");
+    b.push_str("# HELP clotwall_bans_total Total bans issued per jail and kind.\n");
+    b.push_str("# TYPE clotwall_bans_total counter\n");
+    b.push_str("# HELP clotwall_ignored_total Total ignored events per jail.\n");
+    b.push_str("# TYPE clotwall_ignored_total counter\n");
+    b.push_str("# HELP clotwall_tracked_offenders Currently tracked offenders per jail.\n");
+    b.push_str("# TYPE clotwall_tracked_offenders gauge\n");
+
+    let i: u64 = 0u64;
+    while i < snap.jails.len() {
+        b.push_str("clotwall_active_bans{jail=\"");
+        push_prom_escaped(mut b, snap.jails[i].name);
+        b.push_str("\",kind=\"ip\"} ");
+        b.push_u64(snap.jails[i].active_ip_bans);
+        b.push_byte(10u8);
+
+        b.push_str("clotwall_active_bans{jail=\"");
+        push_prom_escaped(mut b, snap.jails[i].name);
+        b.push_str("\",kind=\"subnet\"} ");
+        b.push_u64(snap.jails[i].active_subnet_bans);
+        b.push_byte(10u8);
+
+        b.push_str("clotwall_failures_total{jail=\"");
+        push_prom_escaped(mut b, snap.jails[i].name);
+        b.push_str("\"} ");
+        b.push_u64(snap.jails[i].total_failures);
+        b.push_byte(10u8);
+
+        b.push_str("clotwall_bans_total{jail=\"");
+        push_prom_escaped(mut b, snap.jails[i].name);
+        b.push_str("\",kind=\"ip\"} ");
+        b.push_u64(snap.jails[i].total_bans);
+        b.push_byte(10u8);
+
+        b.push_str("clotwall_bans_total{jail=\"");
+        push_prom_escaped(mut b, snap.jails[i].name);
+        b.push_str("\",kind=\"subnet\"} ");
+        b.push_u64(snap.jails[i].total_subnet_bans);
+        b.push_byte(10u8);
+
+        b.push_str("clotwall_ignored_total{jail=\"");
+        push_prom_escaped(mut b, snap.jails[i].name);
+        b.push_str("\"} ");
+        b.push_u64(snap.jails[i].total_ignored);
+        b.push_byte(10u8);
+
+        b.push_str("clotwall_tracked_offenders{jail=\"");
+        push_prom_escaped(mut b, snap.jails[i].name);
+        b.push_str("\"} ");
+        b.push_u64(snap.jails[i].tracked_offenders);
+        b.push_byte(10u8);
+
+        i = i + 1u64;
+    }
+
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Formats `snap` as a compact JSON health check object.
+pub fn render_health_json(snap: cw_core.EngineSnapshot) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64);
+    b.push_str("{\"ok\":true,\"app\":");
+    push_json_str(mut b, cw_core.APP_NAME);
+    b.push_str(",\"version\":");
+    push_json_str(mut b, cw_core.VERSION);
+    b.push_str(",\"shadow_mode\":");
+    push_json_bool(mut b, snap.shadow_mode);
+    b.push_str(",\"jails\":");
+    b.push_u64(snap.jails.len());
+    b.push_str(",\"active_bans\":");
+    b.push_u64(snap.active_bans.len());
+    b.push_byte(125u8);
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Formats `snap` as a detailed JSON status document for `/status` and CLI inspection.
+pub fn render_status_json(snap: cw_core.EngineSnapshot) -> str {
+    let uptime_s: u64 = saturating_sub(snap.now_s, snap.started_at_s);
+    let avg_parse_ns: u64 = if snap.lines_processed > 0u64 {
+        snap.parse_time_ns_total / snap.lines_processed
+    } else {
+        0u64
+    };
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        256u64 + snap.jails.len() * 192u64 + snap.active_bans.len() * 192u64
+    );
+
+    b.push_str("{\"app\":");
+    push_json_str(mut b, cw_core.APP_NAME);
+    b.push_str(",\"version\":");
+    push_json_str(mut b, cw_core.VERSION);
+    b.push_str(",\"uptime_s\":");
+    b.push_u64(uptime_s);
+    b.push_str(",\"shadow_mode\":");
+    push_json_bool(mut b, snap.shadow_mode);
+    b.push_str(",\"firewall\":");
+    push_json_str(mut b, cw_core.firewall_kind_str(snap.firewall_kind));
+    b.push_str(",\"lines_processed\":");
+    b.push_u64(snap.lines_processed);
+    b.push_str(",\"avg_parse_ns\":");
+    b.push_u64(avg_parse_ns);
+    b.push_str(",\"jails_count\":");
+    b.push_u64(snap.jails.len());
+    b.push_str(",\"active_bans_count\":");
+    b.push_u64(snap.active_bans.len());
+
+    b.push_str(",\"jails\":[");
+    let i: u64 = 0u64;
+    while i < snap.jails.len() {
+        if i > 0u64 { b.push_byte(44u8); }
+        b.push_str("{\"name\":");
+        push_json_str(mut b, snap.jails[i].name);
+        b.push_str(",\"active_ip_bans\":");
+        b.push_u64(snap.jails[i].active_ip_bans);
+        b.push_str(",\"active_subnet_bans\":");
+        b.push_u64(snap.jails[i].active_subnet_bans);
+        b.push_str(",\"total_failures\":");
+        b.push_u64(snap.jails[i].total_failures);
+        b.push_str(",\"total_bans\":");
+        b.push_u64(snap.jails[i].total_bans);
+        b.push_str(",\"total_subnet_bans\":");
+        b.push_u64(snap.jails[i].total_subnet_bans);
+        b.push_str(",\"total_ignored\":");
+        b.push_u64(snap.jails[i].total_ignored);
+        b.push_str(",\"tracked_offenders\":");
+        b.push_u64(snap.jails[i].tracked_offenders);
+        b.push_byte(125u8);
+        i = i + 1u64;
+    }
+
+    b.push_str("],\"active_bans\":[");
+    let k: u64 = 0u64;
+    while k < snap.active_bans.len() {
+        if k > 0u64 { b.push_byte(44u8); }
+        let target_text: str = cw_core.cidr_text(snap.active_bans[k].target);
+        let remaining_s: u64 = saturating_sub(snap.active_bans[k].expires_at_s, snap.now_s);
+        b.push_str("{\"jail\":");
+        push_json_str(mut b, snap.active_bans[k].jail);
+        b.push_str(",\"target\":");
+        push_json_str(mut b, target_text);
+        b.push_str(",\"is_subnet\":");
+        push_json_bool(mut b, snap.active_bans[k].is_subnet);
+        b.push_str(",\"banned_at_s\":");
+        b.push_u64(snap.active_bans[k].banned_at_s);
+        b.push_str(",\"expires_at_s\":");
+        b.push_u64(snap.active_bans[k].expires_at_s);
+        b.push_str(",\"remaining_s\":");
+        b.push_u64(remaining_s);
+        b.push_str(",\"offense_count\":");
+        b.push_u64(snap.active_bans[k].offense_count.to_u64());
+        b.push_str(",\"reason\":");
+        push_json_str(mut b, snap.active_bans[k].reason);
+        b.push_byte(125u8);
+        k = k + 1u64;
+    }
+
+    b.push_str("]}");
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Percent-decodes URL query component bytes (`%XX` and `+` -> space).
+/// Malformed `%` escapes are preserved literally.
+priv fn url_decode(bs: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len);
+    let i: u64 = 0u64;
+    while i < bs.len {
+        let ch: u8 = bs[i];
+        if ch == 43u8 {
+            out.push_byte(32u8);
+            i = i + 1u64;
+        } else if ch == 37u8 && i + 2u64 < bs.len {
+            let hi_opt: Option<u8> = hex_val(bs[i + 1u64]);
+            let lo_opt: Option<u8> = hex_val(bs[i + 2u64]);
+            match (hi_opt, lo_opt) {
+                (Option.Some(hi), Option.Some(lo)) => {
+                    out.push_byte((hi << 4u8) | lo);
+                    i = i + 3u64;
+                },
+                _ => {
+                    out.push_byte(ch);
+                    i = i + 1u64;
+                },
+            }
+        } else {
+            out.push_byte(ch);
+            i = i + 1u64;
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.len == 0u64 { return Option.None }
+    let acc: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < s.len {
+        let ch: u8 = s.byte(i);
+        if ch < 48u8 || ch > 57u8 { return Option.None }
+        let d: u64 = (ch - 48u8).to_u64();
+        if acc > (std.u64.MAX - d) / 10u64 { return Option.None }
+        acc = acc * 10u64 + d;
+        i = i + 1u64;
+    }
+    Option.Some(acc)
+}
+
+/// Looks up `key` inside a raw URL query string (`a=1&b=2`), returning its percent-decoded value.
+priv fn query_param(query: [u8], key: str) -> Option<str> {
+    let n: u64 = query.len;
+    let pos: u64 = 0u64;
+    while pos < n {
+        let amp: u64 = std.bytes.find_byte(query, pos, n, 38u8);
+        let pair_end: u64 = amp;
+        let eq: u64 = std.bytes.find_byte(query, pos, pair_end, 61u8);
+        if eq < pair_end {
+            let k_slice: [u8] = query[pos..eq];
+            if bytes_eq_str(k_slice, key) {
+                return Option.Some(url_decode(query[eq + 1u64..pair_end]));
+            }
+        }
+        pos = if amp < n { amp + 1u64 } else { n };
+    }
+    Option.None
+}
+
+/// Splits an HTTP request target (e.g. `/api/ban?jail=sshd#frag`) into `(path, query_bytes)`.
+priv fn split_path_query(target: [u8]) -> (str, [u8]) {
+    let frag: u64 = std.bytes.find_byte(target, 0u64, target.len, 35u8);
+    let trimmed: [u8] = target[0u64..frag];
+    let qpos: u64 = std.bytes.find_byte(trimmed, 0u64, trimmed.len, 63u8);
+    let path: str = std.text.from_utf8_lossy(trimmed[0u64..qpos]);
+    let query: [u8] = if qpos < trimmed.len { trimmed[qpos + 1u64..trimmed.len] } else { trimmed[trimmed.len..trimmed.len] };
+    (path, query)
+}
+
+/// Parses the first HTTP request line (`METHOD TARGET HTTP/1.x`).
+priv fn parse_request_line(raw: [u8]) -> Option<(str, [u8])> {
+    let nl: u64 = std.bytes.find_byte(raw, 0u64, raw.len, 10u8);
+    let line_end: u64 = if nl > 0u64 && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl };
+    let line: [u8] = raw[0u64..line_end];
+    let sp1: u64 = std.bytes.find_byte(line, 0u64, line.len, 32u8);
+    if sp1 == 0u64 || sp1 >= line.len { return Option.None }
+    let sp2: u64 = std.bytes.find_byte(line, sp1 + 1u64, line.len, 32u8);
+    if sp2 == sp1 + 1u64 { return Option.None }
+    let method: str = std.text.from_utf8_lossy(line[0u64..sp1]);
+    let target: [u8] = line[sp1 + 1u64..sp2];
+    Option.Some((method, target))
+}
+
+priv fn build_http_response_bytes(status_line: str, content_type: str, body: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len + 160u64);
+    b.push_str("HTTP/1.1 ");
+    b.push_str(status_line);
+    b.push_str("\r\nContent-Type: ");
+    b.push_str(content_type);
+    b.push_str("\r\nContent-Length: ");
+    b.push_u64(body.len);
+    b.push_str("\r\nConnection: close\r\n\r\n");
+    b.push_str(body);
+    b
+}
+
+priv fn route_request(method: str, target: [u8], snap: cw_core.EngineSnapshot) -> (std.bytes.Bytes, ControlCommand) {
+    let (path, query): (str, [u8]) = split_path_query(target);
+    if method == "GET" && path == "/metrics" {
+        let body: str = render_prometheus_metrics(snap);
+        return (
+            build_http_response_bytes("200 OK", "text/plain; version=0.0.4; charset=utf-8", body),
+            ControlCommand.None,
+        );
+    }
+    if method == "GET" && path == "/health" {
+        let body: str = render_health_json(snap);
+        return (
+            build_http_response_bytes("200 OK", "application/json", body),
+            ControlCommand.None,
+        );
+    }
+    if method == "GET" && path == "/status" {
+        let body: str = render_status_json(snap);
+        return (
+            build_http_response_bytes("200 OK", "application/json", body),
+            ControlCommand.None,
+        );
+    }
+    if method == "POST" && path == "/api/ban" {
+        let jail: str = match query_param(query, "jail") {
+            Option.Some(v) => v,
+            Option.None => "",
+        };
+        let tgt: str = match query_param(query, "target") {
+            Option.Some(v) => v,
+            Option.None => "",
+        };
+        if jail.len == 0u64 || tgt.len == 0u64 {
+            return (
+                build_http_response_bytes("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing_jail_or_target\"}"),
+                ControlCommand.None,
+            );
+        }
+        let duration_s: u64 = match query_param(query, "duration") {
+            Option.Some(d_str) => match parse_u64_strict(d_str) {
+                Option.Some(val) if val > 0u64 => val,
+                _ => DEFAULT_BAN_DURATION_S,
+            },
+            Option.None => DEFAULT_BAN_DURATION_S,
+        };
+        return (
+            build_http_response_bytes("200 OK", "application/json", "{\"ok\":true,\"queued\":\"ban\"}"),
+            ControlCommand.Ban { jail: jail, target: tgt, duration_s: duration_s },
+        );
+    }
+    if method == "POST" && path == "/api/unban" {
+        let jail: str = match query_param(query, "jail") {
+            Option.Some(v) => v,
+            Option.None => "",
+        };
+        let tgt: str = match query_param(query, "target") {
+            Option.Some(v) => v,
+            Option.None => "",
+        };
+        if jail.len == 0u64 || tgt.len == 0u64 {
+            return (
+                build_http_response_bytes("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing_jail_or_target\"}"),
+                ControlCommand.None,
+            );
+        }
+        return (
+            build_http_response_bytes("200 OK", "application/json", "{\"ok\":true,\"queued\":\"unban\"}"),
+            ControlCommand.Unban { jail: jail, target: tgt },
+        );
+    }
+    if method == "POST" && path == "/api/reload" {
+        return (
+            build_http_response_bytes("200 OK", "application/json", "{\"ok\":true,\"queued\":\"reload\"}"),
+            ControlCommand.Reload,
+        );
+    }
+    (
+        build_http_response_bytes("404 Not Found", "application/json", "{\"error\":\"not_found\"}"),
+        ControlCommand.None,
+    )
+}
+
+/// Finds the byte offset of `\r\n\r\n` inside `bs`, or `bs.len` if absent.
+priv fn find_header_end(bs: [u8]) -> u64 {
+    if bs.len < 4u64 { return bs.len }
+    let limit: u64 = bs.len - 3u64;
+    let i: u64 = 0u64;
+    while i < limit {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return i;
+        }
+        i = i + 1u64;
+    }
+    bs.len
+}
+
+priv fn extract_http_body(raw: [u8]) -> Result<str, str> {
+    let sep: u64 = find_header_end(raw);
+    if sep >= raw.len {
+        return Result.Err { error: "malformed HTTP response: missing header terminator" };
+    }
+    Result.Ok { value: std.text.from_utf8_lossy(raw[sep + 4u64..raw.len]) }
+}
+
+/// Binds a non-blocking HTTP/1.1 control server on `addr_str` (e.g. `"127.0.0.1:9191"`).
+pub fn ControlServer.bind(addr_str: str) -> Result<ControlServer, str> needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(addr_str)?
+    } catch {
+        _ => return Result.Err { error: "invalid control listen address" },
+    };
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 64,
+    };
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(addr, opts)?
+    } catch {
+        err => return Result.Err { error: io_err_str(err) },
+    };
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?;
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    };
+    match nb_err {
+        Option.Some(err) => {
+            std.sys.Net.close_quiet(move listener);
+            return Result.Err { error: io_err_str(err) };
+        },
+        Option.None => (),
+    }
+    let port_res: Result<u16, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Net.local_port(listener)? }
+    } catch {
+        err => Result.Err { error: err },
+    };
+    match port_res {
+        Result.Ok { value: port } => {
+            Result.Ok { value: ControlServer { listener: move listener, bound_port: port } }
+        },
+        Result.Err { error: err } => {
+            std.sys.Net.close_quiet(move listener);
+            Result.Err { error: io_err_str(err) }
+        },
+    }
+}
+
+priv fn is_would_block_or_intr(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn deadline_exceeded(start_ns: u64, deadline_ns: u64) -> bool needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now();
+    now_ns >= start_ns && (now_ns - start_ns) >= deadline_ns
+}
+
+/// Reads the HTTP request head (until `\n`, `MAX_REQ_BYTES`, EOF, or a 150 ms deadline)
+/// from a non-blocking client socket so slow or idle clients never stall the daemon.
+priv fn read_http_request_head(conn: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } {
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64);
+    let start_ns: u64 = std.sys.Clock.now();
+    while req.len() < MAX_REQ_BYTES {
+        if deadline_exceeded(start_ns, CLIENT_IO_DEADLINE_NS) {
+            break;
+        }
+        let remain: u64 = MAX_REQ_BYTES - req.len();
+        let n_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok { value: std.sys.Net.recv_upto(conn, mut req, remain)? }
+        } catch {
+            err => Result.Err { error: err },
+        };
+        match n_res {
+            Result.Ok { value: n } => {
+                if n == 0u64 { break; }
+                let view: [u8] = req.view_of();
+                if std.bytes.find_byte(view, 0u64, view.len, 10u8) < view.len {
+                    break;
+                }
+            },
+            Result.Err { error: err } => {
+                if is_would_block_or_intr(err) {
+                    if deadline_exceeded(start_ns, CLIENT_IO_DEADLINE_NS) {
+                        break;
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1));
+                } else {
+                    break;
+                }
+            },
+        }
+    }
+    req
+}
+
+/// Writes `resp` to a non-blocking client socket via `send_from`, dropping the transfer cleanly
+/// if the 150 ms deadline expires before the peer drains its receive window.
+priv fn write_all_nonblocking(conn: std.os.Fd, resp: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    let total: u64 = resp.len();
+    let sent: u64 = 0u64;
+    let start_ns: u64 = std.sys.Clock.now();
+    while sent < total {
+        if deadline_exceeded(start_ns, CLIENT_IO_DEADLINE_NS) {
+            break;
+        }
+        let n_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok { value: std.sys.Net.send_from(conn, resp, sent)? }
+        } catch {
+            err => Result.Err { error: err },
+        };
+        match n_res {
+            Result.Ok { value: n } => {
+                if n == 0u64 {
+                    if deadline_exceeded(start_ns, CLIENT_IO_DEADLINE_NS) {
+                        break;
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1));
+                } else {
+                    sent = sent + n;
+                }
+            },
+            Result.Err { error: err } => {
+                if is_would_block_or_intr(err) {
+                    if deadline_exceeded(start_ns, CLIENT_IO_DEADLINE_NS) {
+                        break;
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1));
+                } else {
+                    break;
+                }
+            },
+        }
+    }
+}
+
+/// Attempts to accept one pending non-blocking client connection without blocking.
+/// Returns `Option.None` immediately when no client is queued.
+pub fn ControlServer.try_accept(mut srv: ControlServer) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        Option.Some(std.sys.Net.accept_nonblocking(srv.listener)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+/// Handles one accepted non-blocking client connection with bounded 150 ms read/write
+/// deadlines, closing `conn` before returning any queued `ControlCommand`.
+pub fn ControlServer.handle_conn(
+    mut srv: ControlServer,
+    move conn: std.os.Fd,
+    snap: cw_core.EngineSnapshot,
+) -> ControlCommand needs { std.sys.Net, std.sys.Clock } {
+    let _ = srv.bound_port;
+    defer std.sys.Net.close_quiet(move conn);
+
+    let req: std.bytes.Bytes = read_http_request_head(conn);
+    if req.len() == 0u64 {
+        return ControlCommand.None;
+    }
+
+    let (resp, cmd): (std.bytes.Bytes, ControlCommand) = match parse_request_line(req.view_of()) {
+        Option.Some((method, target)) => route_request(method, target, snap),
+        Option.None => (
+            build_http_response_bytes("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"bad_request\"}"),
+            ControlCommand.None,
+        ),
+    };
+
+    write_all_nonblocking(conn, resp);
+    cmd
+}
+
+/// Polls for at most one pending HTTP request without blocking when idle.
+/// Returns `ControlCommand.None` immediately if no client is waiting.
+pub fn ControlServer.poll_once(mut srv: ControlServer, snap: cw_core.EngineSnapshot) -> ControlCommand needs { std.sys.Net, std.sys.Clock } {
+    match ControlServer.try_accept(mut srv) {
+        Option.Some(conn) => ControlServer.handle_conn(mut srv, move conn, snap),
+        Option.None => ControlCommand.None,
+    }
+}
+
+/// Closes the control server's listening socket, consuming `srv`.
+pub fn ControlServer.close(move srv: ControlServer) needs { std.sys.Net } {
+    match move srv {
+        ControlServer { listener, bound_port: _ } => {
+            std.sys.Net.close_quiet(move listener);
+        },
+    }
+}
+
+/// Sends a single HTTP/1.1 request to a local `clotwall` control socket with a 2-second timeout
+/// and returns the response body (capped at 2 MiB).
+pub fn http_local_request(addr_str: str, method: str, path: str) -> Result<str, str> needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(addr_str)?
+    } catch {
+        _ => return Result.Err { error: "invalid control address" },
+    };
+    let timeout: std.os.Timespec = std.os.Timespec { sec: 2, nsec: 0 };
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(addr, Option.Some(timeout))?
+    } catch {
+        err => return Result.Err { error: io_err_str(err) },
+    };
+    defer std.sys.Net.close_quiet(move fd);
+
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(method.len + path.len + 64u64);
+    req.push_str(method);
+    req.push_byte(32u8);
+    req.push_str(path);
+    req.push_str(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+
+    let send_err: Option<std.sys.IoError> = try {
+        std.sys.Net.send(fd, req.view_of())?;
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    };
+    match send_err {
+        Option.Some(err) => return Result.Err { error: io_err_str(err) },
+        Option.None => (),
+    }
+
+    let resp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64);
+    while resp.len() < MAX_RESP_BYTES {
+        let remain: u64 = MAX_RESP_BYTES - resp.len();
+        let n_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok { value: std.sys.Net.recv_upto(fd, mut resp, remain)? }
+        } catch {
+            err => Result.Err { error: err },
+        };
+        match n_res {
+            Result.Ok { value: n } => {
+                if n == 0u64 { break; }
+            },
+            Result.Err { error: err } => {
+                if resp.len() > 0u64 { break; }
+                return Result.Err { error: io_err_str(err) };
+            },
+        }
+    }
+
+    extract_http_body(resp.view_of())
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+priv fn test_sample_snapshot() -> cw_core.EngineSnapshot {
+    let ip: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse("203.0.113.0")?
+    } catch {
+        _ => std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST),
+    };
+    let jails: Vec<cw_core.JailStats> = Vec.new();
+    jails.push(cw_core.JailStats {
+        name: "ssh\"d\\1\n",
+        active_ip_bans: 2u64,
+        active_subnet_bans: 1u64,
+        total_failures: 15u64,
+        total_bans: 3u64,
+        total_subnet_bans: 1u64,
+        total_ignored: 4u64,
+        tracked_offenders: 7u64,
+    });
+    let bans: Vec<cw_core.BanRecord> = Vec.new();
+    bans.push(cw_core.BanRecord {
+        jail: "sshd",
+        target: cw_core.Cidr { addr: ip, prefix: 24u8 },
+        is_subnet: true,
+        banned_at_s: 1000u64,
+        expires_at_s: 1600u64,
+        offense_count: 3u32,
+        reason: "burst \"quote\"\ttab\\slash\n",
+    });
+    cw_core.EngineSnapshot {
+        started_at_s: 900u64,
+        now_s: 1100u64,
+        lines_processed: 500u64,
+        parse_time_ns_total: 250000u64,
+        shadow_mode: false,
+        firewall_kind: cw_core.FirewallKind.Nftables,
+        jails: jails,
+        active_bans: bans,
+    }
+}
+
+test "cw_server_prometheus_metrics_format_and_escaping" {
+    let snap: cw_core.EngineSnapshot = test_sample_snapshot();
+    let out: str = render_prometheus_metrics(snap);
+    assert std.text.contains(out, "clotwall_up 1\n");
+    assert std.text.contains(out, "clotwall_shadow_mode 0\n");
+    assert std.text.contains(out, "clotwall_uptime_seconds 200\n");
+    assert std.text.contains(out, "clotwall_lines_processed_total 500\n");
+    assert std.text.contains(out, "clotwall_parse_nanoseconds_total 250000\n");
+    assert std.text.contains(out, "clotwall_active_bans{jail=\"ssh\\\"d\\\\1\\n\",kind=\"ip\"} 2\n");
+    assert std.text.contains(out, "clotwall_active_bans{jail=\"ssh\\\"d\\\\1\\n\",kind=\"subnet\"} 1\n");
+    assert std.text.contains(out, "clotwall_failures_total{jail=\"ssh\\\"d\\\\1\\n\"} 15\n");
+    assert std.text.contains(out, "clotwall_bans_total{jail=\"ssh\\\"d\\\\1\\n\",kind=\"ip\"} 3\n");
+    assert std.text.contains(out, "clotwall_bans_total{jail=\"ssh\\\"d\\\\1\\n\",kind=\"subnet\"} 1\n");
+    assert std.text.contains(out, "clotwall_ignored_total{jail=\"ssh\\\"d\\\\1\\n\"} 4\n");
+    assert std.text.contains(out, "clotwall_tracked_offenders{jail=\"ssh\\\"d\\\\1\\n\"} 7\n");
+
+    let cr_buf: std.bytes.Bytes = std.bytes.Bytes.new();
+    push_prom_escaped(mut cr_buf, "a\rb\nc\"d\\e");
+    assert std.bytes.Bytes.into_str_lossy(move cr_buf) == "a\\rb\\nc\\\"d\\\\e";
+}
+
+test "cw_server_health_and_status_json_escaping" {
+    let snap: cw_core.EngineSnapshot = test_sample_snapshot();
+    let health: str = render_health_json(snap);
+    assert health == "{\"ok\":true,\"app\":\"clotwall\",\"version\":\"0.1.0\",\"shadow_mode\":false,\"jails\":1,\"active_bans\":1}";
+
+    let status: str = render_status_json(snap);
+    assert std.text.contains(status, "\"app\":\"clotwall\"");
+    assert std.text.contains(status, "\"version\":\"0.1.0\"");
+    assert std.text.contains(status, "\"uptime_s\":200");
+    assert std.text.contains(status, "\"shadow_mode\":false");
+    assert std.text.contains(status, "\"firewall\":\"nftables\"");
+    assert std.text.contains(status, "\"lines_processed\":500");
+    assert std.text.contains(status, "\"avg_parse_ns\":500");
+    assert std.text.contains(status, "\"jails_count\":1");
+    assert std.text.contains(status, "\"active_bans_count\":1");
+    assert std.text.contains(status, "\"name\":\"ssh\\\"d\\\\1\\n\"");
+    assert std.text.contains(status, "\"target\":\"203.0.113.0/24\"");
+    assert std.text.contains(status, "\"is_subnet\":true");
+    assert std.text.contains(status, "\"remaining_s\":500");
+    assert std.text.contains(status, "\"offense_count\":3");
+    assert std.text.contains(status, "\"reason\":\"burst \\\"quote\\\"\\ttab\\\\slash\\n\"");
+}
+
+test "cw_server_url_query_decoding_and_routing" {
+    let q_v4: Vec<u8> = std.bytes.of_str("jail=sshd&target=203.0.113.5%2F24&duration=7200");
+    match query_param(q_v4.view_of(), "jail") {
+        Option.Some(v) => assert v == "sshd",
+        Option.None => assert false,
+    }
+    match query_param(q_v4.view_of(), "target") {
+        Option.Some(v) => assert v == "203.0.113.5/24",
+        Option.None => assert false,
+    }
+    match query_param(q_v4.view_of(), "duration") {
+        Option.Some(v) => assert v == "7200",
+        Option.None => assert false,
+    }
+
+    let q_v6: Vec<u8> = std.bytes.of_str("jail=nginx&target=2001%3Adb8%3A%3A1%2F64");
+    match query_param(q_v6.view_of(), "target") {
+        Option.Some(v) => assert v == "2001:db8::1/64",
+        Option.None => assert false,
+    }
+
+    let snap: cw_core.EngineSnapshot = test_sample_snapshot();
+    let req_bytes: Vec<u8> = std.bytes.of_str("POST /api/ban?jail=sshd&target=203.0.113.5%2F24&duration=7200 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (resp, cmd): (std.bytes.Bytes, ControlCommand) = match parse_request_line(req_bytes.view_of()) {
+        Option.Some((method, target)) => route_request(method, target, snap),
+        Option.None => {
+            assert false;
+            (std.bytes.Bytes.new(), ControlCommand.None)
+        },
+    };
+    match cmd {
+        ControlCommand.Ban { jail, target, duration_s } => {
+            assert jail == "sshd";
+            assert target == "203.0.113.5/24";
+            assert duration_s == 7200u64;
+        },
+        _ => assert false,
+    }
+    let body: str = match extract_http_body(resp.view_of()) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => "",
+    };
+    assert body == "{\"ok\":true,\"queued\":\"ban\"}";
+
+    let raw_unban: Vec<u8> = std.bytes.of_str("POST /api/unban?jail=sshd&target=2001%3Adb8%3A%3A1 HTTP/1.1\r\n\r\n");
+    let (_, unban_cmd): (std.bytes.Bytes, ControlCommand) = match parse_request_line(raw_unban.view_of()) {
+        Option.Some((m, t)) => route_request(m, t, test_sample_snapshot()),
+        Option.None => (std.bytes.Bytes.new(), ControlCommand.None),
+    };
+    match unban_cmd {
+        ControlCommand.Unban { jail, target } => {
+            assert jail == "sshd";
+            assert target == "2001:db8::1";
+        },
+        _ => assert false,
+    }
+
+    let raw_reload: Vec<u8> = std.bytes.of_str("POST /api/reload HTTP/1.1\r\n\r\n");
+    let (_, reload_cmd): (std.bytes.Bytes, ControlCommand) = match parse_request_line(raw_reload.view_of()) {
+        Option.Some((m, t)) => route_request(m, t, test_sample_snapshot()),
+        Option.None => (std.bytes.Bytes.new(), ControlCommand.None),
+    };
+    assert reload_cmd is ControlCommand.Reload;
+
+    let raw_404: Vec<u8> = std.bytes.of_str("GET /missing HTTP/1.1\r\n\r\n");
+    let (resp_404, miss_cmd): (std.bytes.Bytes, ControlCommand) = match parse_request_line(raw_404.view_of()) {
+        Option.Some((m, t)) => route_request(m, t, test_sample_snapshot()),
+        Option.None => (std.bytes.Bytes.new(), ControlCommand.None),
+    };
+    assert miss_cmd is ControlCommand.None;
+    let resp_404_str: str = std.bytes.Bytes.into_str_lossy(move resp_404);
+    assert std.text.contains(resp_404_str, "404 Not Found");
+    assert std.text.contains(resp_404_str, "{\"error\":\"not_found\"}");
+}
+
+test "cw_server_loopback_bind_and_poll_roundtrip" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let srv: ControlServer = match ControlServer.bind("127.0.0.1:0") {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => {
+                assert false;
+                return;
+            },
+        };
+        defer ControlServer.close(move srv);
+
+        let port: u16 = srv.bound_port;
+        assert port > 0u16;
+
+        // No pending connection: poll_once returns None immediately.
+        let idle_cmd: ControlCommand = ControlServer.poll_once(mut srv, test_sample_snapshot());
+        assert idle_cmd is ControlCommand.None;
+
+        // Single-threaded loopback roundtrip for GET /health.
+        let cli: std.os.Fd = std.sys.Net.connect(
+            std.sys.SocketAddr.localhost(port),
+            Option.Some(std.os.Timespec { sec: 2, nsec: 0 }),
+        )?;
+        defer std.sys.Net.close_quiet(move cli);
+
+        let req_bytes: Vec<u8> = std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        std.sys.Net.send(cli, req_bytes.view_of())?;
+
+        let health_cmd: ControlCommand = ControlServer.poll_once(mut srv, test_sample_snapshot());
+        assert health_cmd is ControlCommand.None;
+
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64);
+        let _: u64 = std.sys.Net.recv_upto(cli, mut rx, 4096u64)?;
+        let body: str = match extract_http_body(rx.view_of()) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => "",
+        };
+        assert std.text.contains(body, "\"ok\":true");
+        assert std.text.contains(body, "\"app\":\"clotwall\"");
+    }
+}

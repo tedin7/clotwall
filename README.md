@@ -1,0 +1,91 @@
+# clotwall
+
+A fast, memory-safe intrusion-prevention daemon written in Blood 0.0.19.
+
+`clotwall` is a drop-in successor to legacy Python `fail2ban` that reads systemd
+journal or log files, detects hostile traffic using linear-time DFA regexes, and
+enforces host and subnet bans directly inside kernel `nftables` interval sets.
+
+## Why clotwall over legacy fail2ban
+
+| Capability | legacy fail2ban | clotwall |
+|---|---|---|
+| Regex engine | Backtracking Python `re` (ReDoS-prone) | Linear-time DFA regex (immune to catastrophic backtracking) |
+| Firewall enforcement | Per-IP shell calls / slow chain scans | Kernel `nftables` interval + timeout sets (atomic O(1) lookup) |
+| Botnet mitigation | Manual single-IP bans only | Automatic `/24` (IPv4) & `/48` (IPv6) subnet escalation |
+| Repeat offenders | Separate recidive jail hacks | Built-in exponential backoff (`bantime_increment`, `bantime_factor`, `bantime_maxtime_s`) |
+| Cross-jail awareness | Isolated per-jail tracking | Multi-jail cross-correlation escalation |
+| Lockout protection | Manual `ignoreip` lists | Zero-lockout guardrails (Tailscale, active SSH client, RFC/allowlist CIDRs) |
+| Observability | Log parsing / CLI polling | Built-in Prometheus `/metrics`, JSON `/status`, rate-limited webhook alerts |
+| Migration | N/A | Drop-in `jail.local` + `jail.d` INI compatibility & live read-only `shadow` mode |
+| Typical footprint | ~40–100+ MB Python RSS | ~2–5 MB RSS (`MemoryMax=64M` systemd cap) |
+
+## Quick Start
+
+1. Copy the example configuration (uses RFC 5737 documentation ranges only):
+
+   ```sh
+   sudo mkdir -p /etc/clotwall
+   sudo cp clotwall.example.toml /etc/clotwall/config.toml
+   ```
+
+2. Validate merged `clotwall` TOML and existing `/etc/fail2ban/jail.{local,d}` settings:
+
+   ```sh
+   clotwall check-config
+   ```
+
+3. Run in read-only `shadow` mode side-by-side with `fail2ban` to verify parity before switching:
+
+   ```sh
+   clotwall shadow
+   clotwall --addr 127.0.0.1:9192 status
+   ```
+
+4. Install and start the hardened systemd unit:
+
+   ```sh
+   sudo cp packaging/clotwall.service /etc/systemd/system/clotwall.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now clotwall
+   ```
+
+## CLI Reference
+
+```text
+clotwall [OPTIONS] <COMMAND> [ARGS...]
+```
+
+### Subcommands
+
+- `daemon` — Run the enforcement daemon (default when `--daemon` is passed).
+- `shadow` — Run in read-only parity mode (`shadow_mode = true`, `firewall = dryrun`, default bind `127.0.0.1:9192`).
+- `status [--json]` — Query live daemon `GET /status` and print a summary or raw JSON.
+- `metrics` — Query live daemon `GET /metrics` in Prometheus exposition format.
+- `ban <jail> <ip-or-cidr> [duration_s]` — Ban a host or CIDR via `POST /api/ban` (URL-encodes `/` and `:`).
+- `unban <jail> <ip-or-cidr>` — Unban a host or CIDR via `POST /api/unban`.
+- `test-filter <jail> <log-file>` — Replay a jail filter offline against any log file.
+- `check-config` — Load and validate merged TOML + fail2ban INI configuration.
+- `bench-redos` — Run the linear-time ReDoS and anti-IP-injection self-benchmark.
+- `version` / `--version` / `-V` — Print version and exit.
+- `help` / `--help` / `-h` — Print usage information and exit.
+
+### Global Options
+
+- `--config <path>` — TOML config path (default: `/etc/clotwall/config.toml`).
+- `--fail2ban-jail-local <path>` — fail2ban `jail.local` path (default: `/etc/fail2ban/jail.local`).
+- `--fail2ban-jail-d <dir>` — fail2ban `jail.d` directory (default: `/etc/fail2ban/jail.d`).
+- `--no-fail2ban-compat` — Disable reading `/etc/fail2ban/*`.
+- `--addr <host:port>` — Override HTTP API/metrics bind address (default: `127.0.0.1:9191`).
+- `--db <path>` — Override SQLite state database path.
+- `--firewall <nftables|iptables|dryrun>` — Override firewall enforcement backend.
+
+## Configuration
+
+See [clotwall.example.toml](clotwall.example.toml) for a documented template covering global guardrails, `nftables` settings, webhook alerts, Prometheus metrics, and per-jail escalation options.
+
+## Security & License
+
+`clotwall` runs under a hardened systemd unit (`NoNewPrivileges=yes`, `ProtectSystem=strict`, minimal capabilities `CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH`, `MemoryMax=64M`, `CPUQuota=20%`) and keeps the control API bound to loopback (`127.0.0.1`) by default.
+
+Licensed under the [MIT License](LICENSE).

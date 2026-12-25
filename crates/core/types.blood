@@ -1,0 +1,176 @@
+namespace cw_core;
+
+pub const APP_NAME: str = "clotwall";
+pub const VERSION: str = "0.1.0";
+
+/// An IPv4 or IPv6 network prefix (CIDR). Single IPs use prefix 32 (v4) or 128 (v6).
+@derive(Copy, std.Eq, std.Hash)
+pub struct Cidr {
+    pub addr: std.sys.IpAddr,
+    pub prefix: u8,
+}
+
+/// Firewall enforcement backend.
+@derive(Copy, std.Eq, std.Show)
+pub enum FirewallKind {
+    Nftables,
+    Iptables,
+    DryRun,
+}
+
+/// Log ingestion source backend per jail.
+@derive(Copy, std.Eq, std.Show)
+pub enum SourceKind {
+    Journald,
+    File,
+}
+
+/// Configuration for a single protection jail.
+pub struct JailConfig {
+    pub name: str,
+    pub enabled: bool,
+    pub filter: str,
+    pub custom_patterns: Vec<str>,
+    pub source: SourceKind,
+    pub journal_units: Vec<str>,
+    pub journal_comms: Vec<str>,
+    pub logpath: str,
+    pub ports: Vec<str>,
+    pub protocol: str,
+    pub maxretry: u32,
+    pub findtime_s: u64,
+    pub bantime_s: u64,
+    pub bantime_increment: bool,
+    pub bantime_factor: u32,
+    pub bantime_maxtime_s: u64,
+    pub subnet_escalation: bool,
+    pub subnet_threshold: u32,
+    pub subnet_window_s: u64,
+    pub subnet_bantime_s: u64,
+    pub ignore_cidrs: Vec<Cidr>,
+}
+
+/// Top-level daemon configuration (merged from fail2ban INI and/or clotwall TOML).
+pub struct GlobalConfig {
+    pub db_path: str,
+    pub firewall: FirewallKind,
+    pub nft_table: str,
+    pub nft_reject: bool,
+    pub metrics_addr: str,
+    pub metrics_enabled: bool,
+    pub webhook_url: str,
+    pub webhook_min_interval_s: u64,
+    pub protect_tailscale: bool,
+    pub protect_ssh_client: bool,
+    pub multi_jail_escalation: bool,
+    pub max_tracked_ips: u64,
+    pub shadow_mode: bool,
+    pub ignore_cidrs: Vec<Cidr>,
+    pub jails: Vec<JailConfig>,
+}
+
+/// An active or historical ban record (single host or escalated CIDR subnet).
+pub struct BanRecord {
+    pub jail: str,
+    pub target: Cidr,
+    pub is_subnet: bool,
+    pub banned_at_s: u64,
+    pub expires_at_s: u64,
+    pub offense_count: u32,
+    pub reason: str,
+}
+
+/// Deterministic decision emitted by the core engine.
+pub enum EngineAction {
+    Ban { record: BanRecord },
+    SubnetBan { record: BanRecord, trigger_count: u32 },
+    Unban { jail: str, target: Cidr, is_subnet: bool, reason: str },
+    Ignored { jail: str, ip: std.sys.IpAddr, reason: str },
+}
+
+/// Per-jail live telemetry counters.
+pub struct JailStats {
+    pub name: str,
+    pub active_ip_bans: u64,
+    pub active_subnet_bans: u64,
+    pub total_failures: u64,
+    pub total_bans: u64,
+    pub total_subnet_bans: u64,
+    pub total_ignored: u64,
+    pub tracked_offenders: u64,
+}
+
+/// Point-in-time snapshot exported via HTTP `/metrics`, `/status`, and CLI `clotwall status`.
+pub struct EngineSnapshot {
+    pub started_at_s: u64,
+    pub now_s: u64,
+    pub lines_processed: u64,
+    pub parse_time_ns_total: u64,
+    pub shadow_mode: bool,
+    pub firewall_kind: FirewallKind,
+    pub jails: Vec<JailStats>,
+    pub active_bans: Vec<BanRecord>,
+}
+
+/// Result of matching a single log line against a jail's compiled filter set.
+pub struct FilterMatch {
+    pub ip: std.sys.IpAddr,
+    pub rule_name: str,
+}
+
+/// Construct a sensible default `JailConfig` for `name`.
+pub fn default_jail_config(name: str) -> JailConfig {
+    JailConfig {
+        name: name.clone(),
+        enabled: true,
+        filter: name.clone(),
+        custom_patterns: Vec.new(),
+        source: SourceKind.Journald,
+        journal_units: Vec.new(),
+        journal_comms: Vec.new(),
+        logpath: "",
+        ports: Vec.new(),
+        protocol: "tcp",
+        maxretry: 5u32,
+        findtime_s: 600u64,
+        bantime_s: 3600u64,
+        bantime_increment: true,
+        bantime_factor: 2u32,
+        bantime_maxtime_s: 604800u64,
+        subnet_escalation: true,
+        subnet_threshold: 3u32,
+        subnet_window_s: 3600u64,
+        subnet_bantime_s: 7200u64,
+        ignore_cidrs: Vec.new(),
+    }
+}
+
+/// Construct a sensible default `GlobalConfig`.
+pub fn default_global_config() -> GlobalConfig {
+    GlobalConfig {
+        db_path: "/var/lib/clotwall/clotwall.db",
+        firewall: FirewallKind.Nftables,
+        nft_table: "clotwall",
+        nft_reject: false,
+        metrics_addr: "127.0.0.1:9191",
+        metrics_enabled: true,
+        webhook_url: "",
+        webhook_min_interval_s: 60u64,
+        protect_tailscale: true,
+        protect_ssh_client: true,
+        multi_jail_escalation: true,
+        max_tracked_ips: 65536u64,
+        shadow_mode: false,
+        ignore_cidrs: Vec.new(),
+        jails: Vec.new(),
+    }
+}
+
+/// Helper to format `FirewallKind` as lowercase ASCII string.
+pub fn firewall_kind_str(k: FirewallKind) -> str {
+    match k {
+        FirewallKind.Nftables => "nftables",
+        FirewallKind.Iptables => "iptables",
+        FirewallKind.DryRun => "dryrun",
+    }
+}

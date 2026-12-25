@@ -1,0 +1,619 @@
+namespace cw_core;
+
+priv fn ip_is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 11u8 || b == 12u8
+}
+
+priv fn is_trailing_punct(b: u8) -> bool {
+    b == 44u8 || b == 59u8 || b == 41u8 || ip_is_ascii_ws(b)
+}
+
+priv fn ip_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn v6_hi_lo(v6: std.sys.Ipv6Addr) -> (u64, u64) {
+    let oct: [u8; 16] = std.sys.Ipv6Addr.octets(v6);
+    let hi: u64 = std.bytes.load_u64_be(oct[0..16], 0u64);
+    let lo: u64 = std.bytes.load_u64_be(oct[0..16], 8u64);
+    (hi, lo)
+}
+
+priv fn v6_from_hi_lo(hi: u64, lo: u64) -> std.sys.Ipv6Addr {
+    let buf: [u8; 16] = [0u8; 16];
+    std.bytes.store_u64_be_slice(mut buf, 0u64, hi);
+    std.bytes.store_u64_be_slice(mut buf, 8u64, lo);
+    std.sys.Ipv6Addr.from_octets(buf)
+}
+
+priv fn is_v4_mapped_v6(hi: u64, lo: u64) -> bool {
+    hi == 0u64 && (lo >> 32u64) == 0xffffu64
+}
+
+priv fn normalize_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V4(_) => ip,
+        .V6(v6) => {
+            let (hi, lo): (u64, u64) = v6_hi_lo(v6);
+            if is_v4_mapped_v6(hi, lo) {
+                .V4(std.sys.Ipv4Addr.from_bits(lo.to_u32()))
+            } else {
+                ip
+            }
+        },
+    }
+}
+
+priv fn mask_u32(prefix: u8) -> u32 {
+    if prefix == 0u8 {
+        0u32
+    } else if prefix >= 32u8 {
+        0xffff_ffffu32
+    } else {
+        0xffff_ffffu32 << (32u8 - prefix).to_u32()
+    }
+}
+
+priv fn mask_u64(prefix: u8) -> u64 {
+    if prefix == 0u8 {
+        0u64
+    } else if prefix >= 64u8 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        0xffff_ffff_ffff_ffffu64 << (64u8 - prefix).to_u64()
+    }
+}
+
+priv fn mask_v6_pair(prefix: u8) -> (u64, u64) {
+    if prefix == 0u8 {
+        (0u64, 0u64)
+    } else if prefix < 64u8 {
+        (mask_u64(prefix), 0u64)
+    } else if prefix == 64u8 {
+        (0xffff_ffff_ffff_ffffu64, 0u64)
+    } else if prefix < 128u8 {
+        (0xffff_ffff_ffff_ffffu64, mask_u64(prefix - 64u8))
+    } else {
+        (0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64)
+    }
+}
+
+priv fn is_valid_port(bs: [u8]) -> bool {
+    let n: u64 = bs.len;
+    if n == 0u64 || n > 5u64 {
+        return false;
+    }
+    let val: u32 = 0u32;
+    for i: u64 in 0..n {
+        let b: u8 = bs[i];
+        if !ip_is_ascii_digit(b) {
+            return false;
+        }
+        val = val * 10u32 + (b - 48u8).to_u32();
+    }
+    val <= 65535u32
+}
+
+priv fn parse_prefix_bytes(bs: [u8], max_prefix: u8) -> Option<u8> {
+    let n: u64 = bs.len;
+    if n == 0u64 || n > 3u64 {
+        return .None;
+    }
+    if n > 1u64 && bs[0] == 48u8 {
+        return .None;
+    }
+    let val: u32 = 0u32;
+    for i: u64 in 0..n {
+        let b: u8 = bs[i];
+        if !ip_is_ascii_digit(b) {
+            return .None;
+        }
+        val = val * 10u32 + (b - 48u8).to_u32();
+    }
+    if val > max_prefix.to_u32() {
+        .None
+    } else {
+        .Some(val.to_u8())
+    }
+}
+
+priv fn parse_bare_ip(bs: [u8]) -> Option<std.sys.IpAddr> {
+    try {
+        .Some(std.sys.IpAddr.parse_bytes(bs)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn cidr_canonical(c: Cidr) -> Cidr {
+    let norm: Cidr = cidr_normalize(c);
+    match norm.addr {
+        .V4(_) => norm,
+        .V6(v6) => {
+            if norm.prefix >= 96u8 {
+                let (hi, lo): (u64, u64) = v6_hi_lo(v6);
+                if is_v4_mapped_v6(hi, lo) {
+                    let v4_prefix: u8 = norm.prefix - 96u8;
+                    let v4_bits: u32 = lo.to_u32() & mask_u32(v4_prefix);
+                    return Cidr {
+                        addr: .V4(std.sys.Ipv4Addr.from_bits(v4_bits)),
+                        prefix: v4_prefix,
+                    };
+                }
+            }
+            norm
+        },
+    }
+}
+
+/// Parse an IP address token extracted from a log line.
+/// Trims surrounding ASCII whitespace, optional trailing `,`, `;`, `)`, `]`,
+/// optional `[...]` brackets (with optional `:port`), and optional `:port` on IPv4.
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into `IpAddr.V4`.
+pub fn parse_ip_token(raw: str) -> Option<std.sys.IpAddr> {
+    let raw_vec: Vec<u8> = std.bytes.of_str(raw);
+    let bs: [u8] = raw_vec.view_of();
+    let start: u64 = 0u64;
+    let end: u64 = bs.len;
+
+    while start < end && ip_is_ascii_ws(bs[start]) {
+        start += 1u64;
+    }
+    while end > start && is_trailing_punct(bs[end - 1u64]) {
+        end -= 1u64;
+    }
+    if start >= end {
+        return .None;
+    }
+
+    if bs[start] == 91u8 {
+        let close: u64 = start + 1u64;
+        let found: bool = false;
+        while close < end {
+            if bs[close] == 93u8 {
+                found = true;
+                break;
+            }
+            close += 1u64;
+        }
+        if !found {
+            return .None;
+        }
+        let after: u64 = close + 1u64;
+        if after < end {
+            if bs[after] != 58u8 || !is_valid_port(bs[(after + 1u64)..end]) {
+                return .None;
+            }
+        }
+        start += 1u64;
+        end = close;
+    } else {
+        while end > start && (bs[end - 1u64] == 93u8 || is_trailing_punct(bs[end - 1u64])) {
+            end -= 1u64;
+        }
+    }
+
+    if start >= end {
+        return .None;
+    }
+
+    let colon_count: u64 = 0u64;
+    let last_colon: u64 = start;
+    for i: u64 in start..end {
+        if bs[i] == 58u8 {
+            colon_count += 1u64;
+            last_colon = i;
+        }
+    }
+    if colon_count == 1u64 {
+        let port_start: u64 = last_colon + 1u64;
+        if is_valid_port(bs[port_start..end]) {
+            end = last_colon;
+        }
+    }
+    if start >= end {
+        return .None;
+    }
+
+    match parse_bare_ip(bs[start..end]) {
+        .Some(ip) => .Some(normalize_ip(ip)),
+        .None => .None,
+    }
+}
+
+/// Parse a CIDR string (`ip/prefix`) or bare IP (`ip`, defaulting to `/32` or `/128`).
+/// Normalizes host bits and IPv4-mapped IPv6 addresses.
+pub fn parse_cidr(raw: str) -> Option<Cidr> {
+    let raw_vec: Vec<u8> = std.bytes.of_str(raw);
+    let bs: [u8] = raw_vec.view_of();
+    let start: u64 = 0u64;
+    let end: u64 = bs.len;
+
+    while start < end && ip_is_ascii_ws(bs[start]) {
+        start += 1u64;
+    }
+    while end > start && ip_is_ascii_ws(bs[end - 1u64]) {
+        end -= 1u64;
+    }
+    if start >= end {
+        return .None;
+    }
+
+    let slash_count: u64 = 0u64;
+    let slash_pos: u64 = start;
+    for i: u64 in start..end {
+        if bs[i] == 47u8 {
+            slash_count += 1u64;
+            slash_pos = i;
+        }
+    }
+    if slash_count > 1u64 {
+        return .None;
+    }
+
+    if slash_count == 0u64 {
+        match parse_bare_ip(bs[start..end]) {
+            .Some(ip) => .Some(cidr_from_ip(ip)),
+            .None => .None,
+        }
+    } else {
+        match parse_bare_ip(bs[start..slash_pos]) {
+            .None => .None,
+            .Some(ip) => {
+                let max_p: u8 = match ip {
+                    .V4(_) => 32u8,
+                    .V6(_) => 128u8,
+                };
+                match parse_prefix_bytes(bs[(slash_pos + 1u64)..end], max_p) {
+                    .None => .None,
+                    .Some(p) => .Some(cidr_canonical(Cidr { addr: ip, prefix: p })),
+                }
+            },
+        }
+    }
+}
+
+/// Format an `IpAddr` in canonical dotted-quad (IPv4) or RFC 5952 (IPv6) text.
+pub fn ip_text(ip: std.sys.IpAddr) -> str {
+    std.sys.IpAddr.text(ip)
+}
+
+/// Format a `Cidr` canonically: bare IP for `/32` (v4) or `/128` (v6), otherwise `ip/prefix`.
+pub fn cidr_text(c: Cidr) -> str {
+    let norm: Cidr = cidr_normalize(c);
+    let max_p: u8 = match norm.addr {
+        .V4(_) => 32u8,
+        .V6(_) => 128u8,
+    };
+    if norm.prefix == max_p {
+        return ip_text(norm.addr);
+    }
+    let out: str = "";
+    out.push(ip_text(norm.addr));
+    out.push("/");
+    std.text.push_u64(mut out, norm.prefix.to_u64());
+    out
+}
+
+/// Zero all host bits past `prefix`, safely handling `prefix` values `0`, `32`, `64`, and `128`.
+pub fn cidr_normalize(c: Cidr) -> Cidr {
+    match c.addr {
+        .V4(v4) => {
+            let p: u8 = if c.prefix > 32u8 { 32u8 } else { c.prefix };
+            let masked: u32 = std.sys.Ipv4Addr.bits(v4) & mask_u32(p);
+            Cidr { addr: .V4(std.sys.Ipv4Addr.from_bits(masked)), prefix: p }
+        },
+        .V6(v6) => {
+            let p: u8 = if c.prefix > 128u8 { 128u8 } else { c.prefix };
+            let (hi, lo): (u64, u64) = v6_hi_lo(v6);
+            let (mhi, mlo): (u64, u64) = mask_v6_pair(p);
+            Cidr { addr: .V6(v6_from_hi_lo(hi & mhi, lo & mlo)), prefix: p }
+        },
+    }
+}
+
+/// Build a host `Cidr` (`/32` for IPv4, `/128` for IPv6), normalizing IPv4-mapped IPv6.
+pub fn cidr_from_ip(ip: std.sys.IpAddr) -> Cidr {
+    let norm: std.sys.IpAddr = normalize_ip(ip);
+    match norm {
+        .V4(_) => Cidr { addr: norm, prefix: 32u8 },
+        .V6(_) => Cidr { addr: norm, prefix: 128u8 },
+    }
+}
+
+/// Escalation subnet for an IP: normalized `/24` (IPv4) or `/48` (IPv6).
+pub fn subnet_of(ip: std.sys.IpAddr) -> Cidr {
+    let norm: std.sys.IpAddr = normalize_ip(ip);
+    match norm {
+        .V4(_) => cidr_normalize(Cidr { addr: norm, prefix: 24u8 }),
+        .V6(_) => cidr_normalize(Cidr { addr: norm, prefix: 48u8 }),
+    }
+}
+
+/// Return true iff `ip` is contained within `net` (O(1) bitmask match).
+/// Different IP families return `false`; IPv4-mapped IPv6 is normalized before matching.
+pub fn cidr_contains(net: Cidr, ip: std.sys.IpAddr) -> bool {
+    let n: Cidr = cidr_canonical(net);
+    let addr: std.sys.IpAddr = normalize_ip(ip);
+    match (n.addr, addr) {
+        (.V4(nv), .V4(iv)) => {
+            let m: u32 = mask_u32(n.prefix);
+            (std.sys.Ipv4Addr.bits(iv) & m) == (std.sys.Ipv4Addr.bits(nv) & m)
+        },
+        (.V6(nv), .V6(iv)) => {
+            let (nhi, nlo): (u64, u64) = v6_hi_lo(nv);
+            let (ihi, ilo): (u64, u64) = v6_hi_lo(iv);
+            let (mhi, mlo): (u64, u64) = mask_v6_pair(n.prefix);
+            ((ihi & mhi) == (nhi & mhi)) && ((ilo & mlo) == (nlo & mlo))
+        },
+        _ => false,
+    }
+}
+
+/// Return true iff any IP address belongs to both `a` and `b`.
+pub fn cidr_overlaps(a: Cidr, b: Cidr) -> bool {
+    let ca: Cidr = cidr_canonical(a);
+    let cb: Cidr = cidr_canonical(b);
+    match (ca.addr, cb.addr) {
+        (.V4(av), .V4(bv)) => {
+            let p: u8 = if ca.prefix < cb.prefix { ca.prefix } else { cb.prefix };
+            let m: u32 = mask_u32(p);
+            (std.sys.Ipv4Addr.bits(av) & m) == (std.sys.Ipv4Addr.bits(bv) & m)
+        },
+        (.V6(av), .V6(bv)) => {
+            let p: u8 = if ca.prefix < cb.prefix { ca.prefix } else { cb.prefix };
+            let (ahi, alo): (u64, u64) = v6_hi_lo(av);
+            let (bhi, blo): (u64, u64) = v6_hi_lo(bv);
+            let (mhi, mlo): (u64, u64) = mask_v6_pair(p);
+            ((ahi & mhi) == (bhi & mhi)) && ((alo & mlo) == (blo & mlo))
+        },
+        _ => false,
+    }
+}
+
+/// Return true iff `ip` is loopback (`127.0.0.0/8` or `::1`).
+pub fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    let addr: std.sys.IpAddr = normalize_ip(ip);
+    match addr {
+        .V4(v4) => (std.sys.Ipv4Addr.bits(v4) & 0xff00_0000u32) == 0x7f00_0000u32,
+        .V6(v6) => {
+            let (hi, lo): (u64, u64) = v6_hi_lo(v6);
+            hi == 0u64 && lo == 1u64
+        },
+    }
+}
+
+/// Return true iff `ip` is in Tailscale space (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
+pub fn is_tailscale(ip: std.sys.IpAddr) -> bool {
+    let addr: std.sys.IpAddr = normalize_ip(ip);
+    match addr {
+        .V4(v4) => (std.sys.Ipv4Addr.bits(v4) & 0xffc0_0000u32) == 0x6440_0000u32,
+        .V6(v6) => {
+            let (hi, _lo): (u64, u64) = v6_hi_lo(v6);
+            (hi & 0xffff_ffff_ffff_0000u64) == 0xfd7a_115c_a1e0_0000u64
+        },
+    }
+}
+
+/// Return true iff `ip` matches any CIDR in `list`.
+pub fn is_in_cidr_list(list: [Cidr], ip: std.sys.IpAddr) -> bool {
+    let addr: std.sys.IpAddr = normalize_ip(ip);
+    for i: u64 in 0..list.len {
+        if cidr_contains(list[i], addr) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Default safe allowlist: loopback (`127.0.0.0/8`, `::1/128`), plus Tailscale CIDRs when enabled.
+pub fn default_safe_cidrs(protect_tailscale: bool) -> Vec<Cidr> {
+    let out: Vec<Cidr> = Vec.new<Cidr>();
+    out.push(Cidr { addr: .V4(std.sys.Ipv4Addr.from_bits(0x7f00_0000u32)), prefix: 8u8 });
+    out.push(Cidr { addr: .V6(std.sys.Ipv6Addr.LOCALHOST), prefix: 128u8 });
+    if protect_tailscale {
+        out.push(Cidr { addr: .V4(std.sys.Ipv4Addr.from_bits(0x6440_0000u32)), prefix: 10u8 });
+        out.push(Cidr { addr: .V6(v6_from_hi_lo(0xfd7a_115c_a1e0_0000u64, 0u64)), prefix: 48u8 });
+    }
+    out
+}
+
+test "cw_ip_parse_token_variants_and_mapped_v6" {
+    let ip4: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xcb00_7105u32));
+    assert parse_ip_token("203.0.113.5") == .Some(ip4);
+    assert parse_ip_token("  203.0.113.5:54321, ") == .Some(ip4);
+    assert parse_ip_token("[203.0.113.5]:443;") == .Some(ip4);
+    assert parse_ip_token("203.0.113.5);") == .Some(ip4);
+    assert parse_ip_token("203.0.113.5]") == .Some(ip4);
+    assert parse_ip_token("::ffff:203.0.113.5") == .Some(ip4);
+    assert parse_ip_token("[::FFFF:203.0.113.5]:22,") == .Some(ip4);
+
+    let v6_want: std.sys.IpAddr = .V6(v6_from_hi_lo(0x2001_0db8_0000_0000u64, 1u64));
+    assert parse_ip_token("2001:db8::1") == .Some(v6_want);
+    assert parse_ip_token("  [2001:db8::1]:8080, ") == .Some(v6_want);
+    assert parse_ip_token("[2001:db8::1])") == .Some(v6_want);
+
+    assert parse_ip_token("") == .None;
+    assert parse_ip_token("   ") == .None;
+    assert parse_ip_token("[]") == .None;
+    assert parse_ip_token("[2001:db8::1") == .None;
+    assert parse_ip_token("[2001:db8::1]:bad") == .None;
+    assert parse_ip_token("203.0.113.5:99999") == .None;
+    assert parse_ip_token("203.0.113.5:abc") == .None;
+    assert parse_ip_token("203.0.113.5/24") == .None;
+    assert parse_ip_token("not-an-ip") == .None;
+}
+
+test "cw_ip_parse_cidr_and_text_formatting" {
+    match parse_cidr("198.51.100.42/24") {
+        .Some(c) => {
+            assert c.prefix == 24u8;
+            assert cidr_text(c) == "198.51.100.0/24";
+            assert ip_text(c.addr) == "198.51.100.0";
+        },
+        .None => assert false,
+    }
+    match parse_cidr("198.51.100.42") {
+        .Some(c) => {
+            assert c.prefix == 32u8;
+            assert cidr_text(c) == "198.51.100.42";
+        },
+        .None => assert false,
+    }
+    match parse_cidr("2001:db8:1::abcd") {
+        .Some(c) => {
+            assert c.prefix == 128u8;
+            assert cidr_text(c) == "2001:db8:1::abcd";
+        },
+        .None => assert false,
+    }
+    match parse_cidr("2001:db8:1:2::5/48") {
+        .Some(c) => {
+            assert c.prefix == 48u8;
+            assert cidr_text(c) == "2001:db8:1::/48";
+        },
+        .None => assert false,
+    }
+    match parse_cidr("::ffff:192.0.2.9/120") {
+        .Some(c) => {
+            assert c.prefix == 24u8;
+            assert cidr_text(c) == "192.0.2.0/24";
+        },
+        .None => assert false,
+    }
+    match parse_cidr("192.0.2.9/0") {
+        .Some(c) => {
+            assert c.prefix == 0u8;
+            assert cidr_text(c) == "0.0.0.0/0";
+        },
+        .None => assert false,
+    }
+    match parse_cidr("2001:db8::9/0") {
+        .Some(c) => {
+            assert c.prefix == 0u8;
+            assert cidr_text(c) == "::/0";
+        },
+        .None => assert false,
+    }
+    assert parse_cidr("192.0.2.1/33") == .None;
+    assert parse_cidr("2001:db8::1/129") == .None;
+    assert parse_cidr("192.0.2.1/") == .None;
+    assert parse_cidr("192.0.2.1/24/8") == .None;
+    assert parse_cidr("192.0.2.1/024") == .None;
+    assert parse_cidr("192.0.2.1:443") == .None;
+}
+
+test "cw_ip_cidr_normalize_boundary_prefixes" {
+    let v4_all: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xffff_ffffu32));
+    assert cidr_text(cidr_normalize(Cidr { addr: v4_all, prefix: 0u8 })) == "0.0.0.0/0";
+    assert cidr_text(cidr_normalize(Cidr { addr: v4_all, prefix: 24u8 })) == "255.255.255.0/24";
+    assert cidr_text(cidr_normalize(Cidr { addr: v4_all, prefix: 32u8 })) == "255.255.255.255";
+
+    let v6_all: std.sys.IpAddr = .V6(v6_from_hi_lo(0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64));
+    assert cidr_text(cidr_normalize(Cidr { addr: v6_all, prefix: 0u8 })) == "::/0";
+    assert cidr_text(cidr_normalize(Cidr { addr: v6_all, prefix: 48u8 })) == "ffff:ffff:ffff::/48";
+    assert cidr_text(cidr_normalize(Cidr { addr: v6_all, prefix: 64u8 })) == "ffff:ffff:ffff:ffff::/64";
+    assert cidr_text(cidr_normalize(Cidr { addr: v6_all, prefix: 128u8 })) == "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+}
+
+test "cw_ip_contains_and_overlaps_and_subnet_of" {
+    let v4_any: Cidr = match parse_cidr("0.0.0.0/0") { .Some(c) => c, .None => { assert false; return; } };
+    let v4_24: Cidr = match parse_cidr("203.0.113.0/24") { .Some(c) => c, .None => { assert false; return; } };
+    let v4_host: Cidr = match parse_cidr("203.0.113.99/32") { .Some(c) => c, .None => { assert false; return; } };
+    let v4_other: Cidr = match parse_cidr("203.0.113.128/25") { .Some(c) => c, .None => { assert false; return; } };
+    let v4_disjoint: Cidr = match parse_cidr("198.51.100.0/24") { .Some(c) => c, .None => { assert false; return; } };
+    let v6_any: Cidr = match parse_cidr("::/0") { .Some(c) => c, .None => { assert false; return; } };
+    let v6_48: Cidr = match parse_cidr("2001:db8:abcd::/48") { .Some(c) => c, .None => { assert false; return; } };
+    let v6_64: Cidr = match parse_cidr("2001:db8:abcd:1234::/64") { .Some(c) => c, .None => { assert false; return; } };
+    let v6_other: Cidr = match parse_cidr("2001:db8:abce::/48") { .Some(c) => c, .None => { assert false; return; } };
+
+    let ip4_in: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xcb00_7163u32));
+    let ip4_mapped: std.sys.IpAddr = .V6(v6_from_hi_lo(0u64, 0x0000_ffff_cb00_7163u64));
+    let ip4_out: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xc633_6401u32));
+    let ip6_in: std.sys.IpAddr = .V6(v6_from_hi_lo(0x2001_0db8_abcd_1234u64, 9u64));
+    let ip6_out: std.sys.IpAddr = .V6(v6_from_hi_lo(0x2001_0db8_abce_0000u64, 1u64));
+
+    assert cidr_contains(v4_any, ip4_in);
+    assert cidr_contains(v4_any, ip4_mapped);
+    assert !cidr_contains(v4_any, ip6_in);
+    assert cidr_contains(v4_24, ip4_in);
+    assert cidr_contains(v4_24, ip4_mapped);
+    assert !cidr_contains(v4_24, ip4_out);
+    assert cidr_contains(v4_host, ip4_in);
+    assert cidr_contains(v4_host, ip4_mapped);
+    assert !cidr_contains(v4_24, ip6_in);
+
+    assert cidr_contains(v6_any, ip6_in);
+    assert !cidr_contains(v6_any, ip4_in);
+    assert !cidr_contains(v6_any, ip4_mapped);
+    assert cidr_contains(v6_48, ip6_in);
+    assert cidr_contains(v6_64, ip6_in);
+    assert !cidr_contains(v6_48, ip6_out);
+    assert !cidr_contains(v6_64, ip4_in);
+
+    let mapped_cidr: Cidr = Cidr { addr: ip4_mapped, prefix: 120u8 };
+    assert cidr_contains(mapped_cidr, ip4_in);
+    assert cidr_overlaps(mapped_cidr, v4_24);
+    assert cidr_overlaps(mapped_cidr, v4_host);
+    assert cidr_overlaps(mapped_cidr, v4_other);
+    assert !cidr_overlaps(mapped_cidr, v4_disjoint);
+
+    assert cidr_overlaps(v4_24, v4_host);
+    assert cidr_overlaps(v4_host, v4_24);
+    assert cidr_overlaps(v4_any, v4_other);
+    assert cidr_overlaps(v4_24, v4_other);
+    assert !cidr_overlaps(v4_host, v4_other);
+    assert !cidr_overlaps(v4_24, v4_disjoint);
+    assert !cidr_overlaps(v4_24, v6_48);
+    assert cidr_overlaps(v6_48, v6_64);
+    assert !cidr_overlaps(v6_48, v6_other);
+
+    assert subnet_of(ip4_in) == v4_24;
+    assert subnet_of(ip4_mapped) == v4_24;
+    assert subnet_of(ip6_in) == v6_48;
+    assert cidr_from_ip(ip4_mapped) == v4_host;
+}
+
+test "cw_ip_loopback_tailscale_and_safe_list" {
+    let lo4: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32));
+    let lo4_high: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0x7fff_fffeu32));
+    let lo4_mapped: std.sys.IpAddr = .V6(v6_from_hi_lo(0u64, 0x0000_ffff_7f00_0001u64));
+    let lo6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.LOCALHOST);
+    let ts4_start: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0x6440_0000u32));
+    let ts4_end: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0x647f_ffffu32));
+    let ts4_before: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0x643f_ffffu32));
+    let ts4_after: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0x6480_0000u32));
+    let ts6: std.sys.IpAddr = .V6(v6_from_hi_lo(0xfd7a_115c_a1e0_1234u64, 0xabcdu64));
+    let ts6_out: std.sys.IpAddr = .V6(v6_from_hi_lo(0xfd7a_115c_a1e1_0000u64, 0u64));
+    let pub4: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xcb00_7105u32));
+
+    assert is_loopback(lo4);
+    assert is_loopback(lo4_high);
+    assert is_loopback(lo4_mapped);
+    assert is_loopback(lo6);
+    assert !is_loopback(pub4);
+    assert !is_loopback(ts4_start);
+
+    assert is_tailscale(ts4_start);
+    assert is_tailscale(ts4_end);
+    assert !is_tailscale(ts4_before);
+    assert !is_tailscale(ts4_after);
+    assert is_tailscale(ts6);
+    assert !is_tailscale(ts6_out);
+    assert !is_tailscale(lo4);
+
+    let safe_with_ts: Vec<Cidr> = default_safe_cidrs(true);
+    assert safe_with_ts.len() == 4u64;
+    assert is_in_cidr_list(safe_with_ts.view_of(), lo4);
+    assert is_in_cidr_list(safe_with_ts.view_of(), lo6);
+    assert is_in_cidr_list(safe_with_ts.view_of(), ts4_start);
+    assert is_in_cidr_list(safe_with_ts.view_of(), ts6);
+    assert !is_in_cidr_list(safe_with_ts.view_of(), pub4);
+
+    let safe_no_ts: Vec<Cidr> = default_safe_cidrs(false);
+    assert safe_no_ts.len() == 2u64;
+    assert is_in_cidr_list(safe_no_ts.view_of(), lo4);
+    assert is_in_cidr_list(safe_no_ts.view_of(), lo6);
+    assert !is_in_cidr_list(safe_no_ts.view_of(), ts4_start);
+    assert !is_in_cidr_list(safe_no_ts.view_of(), ts6);
+}

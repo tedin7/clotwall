@@ -1,0 +1,9 @@
+Package {
+    name: "cw_core"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "regex", caps: [] }
+        Dep { name: "toml", caps: [] }
+    ]
+}

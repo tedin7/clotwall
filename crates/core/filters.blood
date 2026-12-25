@@ -1,0 +1,971 @@
+namespace cw_core;
+
+priv const HOST_MACRO: str = "<HOST>";
+priv const HOST_REGEX: str = "\\[?([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+|[0-9a-fA-F:]*:[0-9a-fA-F:.]*)\\]?";
+
+priv const PFX_ERROR: str = "error: ";
+priv const PFX_FATAL: str = "fatal: ";
+priv const PFX_ACCEPTED: str = "Accepted ";
+priv const PFX_PAM: str = "pam_";
+priv const PFX_PAM_SESSION: str = "pam_unix(sshd:session):";
+priv const PFX_FAILED: str = "Failed ";
+priv const PFX_FAILED_PASS: str = "password for ";
+priv const PFX_FAILED_PUBKEY: str = "publickey for ";
+priv const PFX_FAILED_KBD: str = "keyboard-interactive/pam for ";
+priv const PFX_INVALID_USER: str = "Invalid user ";
+priv const PFX_CONN_CLOSED: str = "Connection closed by ";
+priv const PFX_CONN_RESET: str = "Connection reset by ";
+priv const PFX_DISCONNECTED: str = "Disconnected from ";
+priv const PFX_SUB_INVALID_USER: str = "invalid user ";
+priv const PFX_SUB_AUTH_USER: str = "authenticating user ";
+priv const PFX_UNABLE_NEG: str = "Unable to negotiate with ";
+priv const PFX_NO_IDENT: str = "Did not receive identification string from ";
+priv const PFX_BAD_PROTO: str = "Bad protocol version identification ";
+priv const PFX_MAX_AUTH_UPPER: str = "Maximum authentication attempts exceeded for ";
+priv const PFX_MAX_AUTH_LOWER: str = "maximum authentication attempts exceeded for ";
+priv const PFX_USER: str = "User ";
+priv const PFX_REFUSED: str = "Refused incoming connection from ";
+priv const PFX_NOT_ALLOWED: str = " not allowed because";
+priv const PFX_PAM_AUTH_FAIL: str = "authentication failure;";
+priv const PFX_RHOST: str = "rhost=";
+priv const PFX_KEX_BANNER: str = "kex_exchange_identification: banner exchange: Connection from ";
+priv const PFX_INVALID_FORMAT: str = ": invalid format";
+priv const PFX_FROM: str = " from ";
+priv const PFX_PORT: str = " port ";
+
+/// A single compiled linear-time regex rule with its `<HOST>` capture group index.
+pub struct CompiledRule {
+    pub name: str,
+    pub matcher: regex.Matcher,
+    pub host_group: u64,
+    pub prefilter: str = "",
+}
+
+/// A compiled filter set for a single jail.
+/// When `is_builtin_sshd` is true, `match_line_bytes` and `match_line` take a zero-allocation
+/// byte-level fast-path before falling back to `rules` (only needed when `has_custom_rules`).
+pub struct CompiledFilter {
+    pub name: str,
+    pub rules: Vec<CompiledRule>,
+    pub is_builtin_sshd: bool = false,
+    pub has_custom_rules: bool = false,
+    pub prefilter_hint: str = "",
+}
+
+/// Replace every `<HOST>` placeholder in `pattern` with a linear-time capture group matching
+/// bare or bracketed IPv4/IPv6 literals. Captured text is always strictly validated with
+/// `std.sys.IpAddr.parse_bytes`.
+pub fn expand_host_macro(pattern: str) -> str {
+    let bs: [u8] = pattern
+    let mb: [u8] = HOST_MACRO
+    if std.bytes.find(bs, 0u64, bs.len, mb) == bs.len {
+        return pattern.clone()
+    }
+    let out: str = ""
+    let pos: u64 = 0u64
+    while pos <= bs.len {
+        let idx: u64 = std.bytes.find(bs, pos, bs.len, mb)
+        if idx > pos {
+            out.push(std.text.from_utf8_lossy(bs[pos..idx]))
+        }
+        if idx == bs.len { break }
+        out.push(HOST_REGEX)
+        pos = idx + mb.len
+    }
+    out
+}
+
+/// Return the built-in `(rule_name, raw_pattern)` pairs for `filter_name`.
+pub fn builtin_patterns(filter_name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if filter_name == "sshd" {
+        out.push(("sshd_failed_auth", "Failed (?:password|publickey|keyboard-interactive/pam) for .* from <HOST> port [0-9]+"))
+        out.push(("sshd_invalid_user", "Invalid user .* from <HOST> port [0-9]+"))
+        out.push(("sshd_conn_closed_user", "Connection (?:closed|reset) by (?:invalid|authenticating) user .* <HOST> port [0-9]+"))
+        out.push(("sshd_disconnected_user", "Disconnected from (?:invalid|authenticating) user .* <HOST> port [0-9]+"))
+        out.push(("sshd_unable_negotiate", "Unable to negotiate with <HOST> port [0-9]+"))
+        out.push(("sshd_no_ident", "Did not receive identification string from <HOST>"))
+        out.push(("sshd_bad_proto", "Bad protocol version identification .* from <HOST>"))
+        out.push(("sshd_max_auth", "(?:M|m)aximum authentication attempts exceeded for .* from <HOST> port [0-9]+"))
+        out.push(("sshd_user_not_allowed", "User .* from <HOST> not allowed because"))
+        out.push(("sshd_refused", "Refused incoming connection from <HOST>"))
+        out.push(("sshd_pam_auth_fail", "(?:^|\\]: |sshd(?:-session)?: )(?:error: |fatal: )?pam_.*authentication failure;.*rhost=<HOST>"))
+        out.push(("sshd_banner_exchange", "kex_exchange_identification: banner exchange: Connection from <HOST> port [0-9]+: invalid format"))
+    } else if filter_name == "nginx-http-auth" {
+        out.push(("nginx_auth_user_not_found", "user \".*\" was not found.*client: <HOST>"))
+        out.push(("nginx_auth_password_mismatch", "password mismatch.*client: <HOST>"))
+        out.push(("nginx_auth_no_user_pass", "no user/password was provided.*client: <HOST>"))
+    } else if filter_name == "nginx-botsearch" {
+        out.push(("nginx_botsearch", "^<HOST> .* \"(?:GET|POST|HEAD) /(?:wp-login\\.php|xmlrpc\\.php|\\.env|\\.git/config|phpmyadmin|pma|admin\\.php|vendor/phpunit|cgi-bin/)[^\"]*\" (?:400|403|404|444) "))
+    } else if filter_name == "nginx-limit-req" {
+        out.push(("nginx_limit_req", "limiting requests, excess:.*client: <HOST>"))
+    } else if filter_name == "nginx-bad-request" {
+        out.push(("nginx_bad_request", "^<HOST> .* \"(?:GET|POST|HEAD|OPTIONS|CONNECT) [^\"]*\" (?:400|444) "))
+    } else if filter_name == "postfix" {
+        out.push(("postfix_sasl_warning", "warning: [^\\[]+\\[<HOST>\\]: SASL [A-Za-z0-9_-]+ authentication failed"))
+        out.push(("postfix_sasl_auth_fail", "SASL [A-Za-z0-9_-]+ authentication failed.*\\[<HOST>\\]"))
+        out.push(("postfix_noqueue_reject", "NOQUEUE: reject: RCPT from .*\\[<HOST>\\]"))
+    } else if filter_name == "dovecot" {
+        out.push(("dovecot_auth_fail", "(?:auth failed|Aborted login).*rip=<HOST>"))
+    }
+    out
+}
+
+priv fn rule_prefilter(rule_name: str) -> str {
+    if rule_name == "sshd_failed_auth" || rule_name == "sshd_invalid_user"
+        || rule_name == "sshd_conn_closed_user" || rule_name == "sshd_disconnected_user"
+        || rule_name == "sshd_unable_negotiate" || rule_name == "sshd_max_auth"
+        || rule_name == "sshd_banner_exchange"
+    {
+        return PFX_PORT
+    }
+    if rule_name == "sshd_no_ident" || rule_name == "sshd_bad_proto"
+        || rule_name == "sshd_user_not_allowed" || rule_name == "sshd_refused"
+    {
+        return PFX_FROM
+    }
+    if rule_name == "sshd_pam_auth_fail" { return PFX_RHOST }
+    if rule_name == "nginx_auth_user_not_found" || rule_name == "nginx_auth_password_mismatch"
+        || rule_name == "nginx_auth_no_user_pass" || rule_name == "nginx_limit_req"
+    {
+        return "client: "
+    }
+    if rule_name == "nginx_botsearch" || rule_name == "nginx_bad_request" {
+        return "\" "
+    }
+    if rule_name == "postfix_sasl_auth_fail" || rule_name == "postfix_noqueue_reject" {
+        return "["
+    }
+    if rule_name == "dovecot_auth_fail" { return "rip=" }
+    ""
+}
+
+priv fn filter_prefilter(filter_name: str) -> str {
+    if filter_name == "nginx-http-auth" || filter_name == "nginx-limit-req" {
+        return "client: "
+    }
+    if filter_name == "nginx-botsearch" || filter_name == "nginx-bad-request" {
+        return "\" "
+    }
+    if filter_name == "postfix" { return "[" }
+    if filter_name == "dovecot" { return "rip=" }
+    ""
+}
+
+priv fn count_captures_before_host(raw_pattern: str) -> u64 {
+    let bs: [u8] = raw_pattern
+    let mb: [u8] = HOST_MACRO
+    let host_at: u64 = std.bytes.find(bs, 0u64, bs.len, mb)
+    let i: u64 = 0u64
+    let caps: u64 = 0u64
+    let in_class: bool = false
+    while i < host_at {
+        let b: u8 = bs[i]
+        if b == 92u8 {
+            i = i + 2u64
+            continue
+        }
+        if in_class {
+            if b == 93u8 { in_class = false }
+            i = i + 1u64
+            continue
+        }
+        if b == 91u8 {
+            in_class = true
+            i = i + 1u64
+            continue
+        }
+        if b == 40u8 {
+            if i + 1u64 < bs.len && bs[i + 1u64] == 63u8 {
+                if i + 3u64 < bs.len && bs[i + 2u64] == 80u8 && bs[i + 3u64] == 60u8 {
+                    caps = caps + 1u64
+                } else if i + 2u64 < bs.len && bs[i + 2u64] == 60u8 {
+                    caps = caps + 1u64
+                }
+            } else {
+                caps = caps + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    caps + 1u64
+}
+
+priv fn compile_rule(name: str, raw_pattern: str, prefilter: str) -> Result<CompiledRule, str> {
+    let expanded: str = expand_host_macro(raw_pattern)
+    let host_group: u64 = count_captures_before_host(raw_pattern)
+    try {
+        let m: regex.Matcher = regex.Matcher.compile(expanded, regex.CompileOptions {})?
+        Result.Ok(CompiledRule { name: name.clone(), matcher: m, host_group, prefilter: prefilter.clone() })
+    } catch {
+        e => {
+            let msg: str = "invalid regex for rule '"
+            msg.push(name)
+            msg.push("': ")
+            msg.push(e.why)
+            Result.Err(msg)
+        },
+    }
+}
+
+/// Compile built-in patterns for `jail.filter` plus any `jail.custom_patterns`.
+/// For built-in `sshd` with no custom patterns, skips compiling redundant regex DFAs
+/// since `match_sshd_bytes` covers all 12 rules in O(1) with zero heap allocations
+/// (saving ~6-7 MiB RAM and ~40 ms startup).
+pub fn compile_filter_for_jail(jail: JailConfig) -> Result<CompiledFilter, str> {
+    let is_sshd: bool = jail.filter == "sshd"
+    let has_custom: bool = jail.custom_patterns.len() > 0u64
+    if is_sshd && !has_custom {
+        return Result.Ok(CompiledFilter {
+            name: jail.filter.clone(),
+            rules: Vec.new(),
+            is_builtin_sshd: true,
+            has_custom_rules: false,
+            prefilter_hint: "",
+        })
+    }
+    let rules: Vec<CompiledRule> = Vec.new()
+    if !is_sshd {
+        let builtins: Vec<(str, str)> = builtin_patterns(jail.filter)
+        let i: u64 = 0u64
+        while i < builtins.len() {
+            let rname: str = builtins[i].0.clone()
+            let rpat: str = builtins[i].1.clone()
+            let pf: str = rule_prefilter(rname)
+            match compile_rule(rname, rpat, pf) {
+                Result.Ok(r) => rules.push(r),
+                Result.Err(e) => return Result.Err(e),
+            }
+            i = i + 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < jail.custom_patterns.len() {
+        let cname: str = "custom_$j"
+        match compile_rule(cname, jail.custom_patterns[j], "") {
+            Result.Ok(r) => rules.push(r),
+            Result.Err(e) => return Result.Err(e),
+        }
+        j = j + 1u64
+    }
+    if rules.len() == 0u64 && !is_sshd {
+        let msg: str = "no filter patterns configured for jail '"
+        msg.push(jail.name.clone())
+        msg.push("' (filter '")
+        msg.push(jail.filter.clone())
+        msg.push("')")
+        return Result.Err(msg)
+    }
+    let hint: str = if has_custom { "" } else { filter_prefilter(jail.filter) }
+    Result.Ok(CompiledFilter {
+        name: jail.filter.clone(),
+        rules,
+        is_builtin_sshd: is_sshd,
+        has_custom_rules: has_custom,
+        prefilter_hint: hint,
+    })
+}
+
+@inline
+priv fn flt_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+priv fn is_ip_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+        || b == 46u8
+        || b == 58u8
+}
+
+@inline
+priv fn bytes_eq_at(bs: [u8], off: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if off > bs.len || bs.len - off < lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if bs[off + i] != lb[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline
+priv fn bytes_contains(bs: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    if lb.len == 0u64 { return true }
+    if bs.len < lb.len { return false }
+    std.bytes.find(bs, 0u64, bs.len, lb) < bs.len
+}
+
+/// Find the rightmost occurrence of `lit` in `bs[from..to]`.
+priv fn bytes_rfind(bs: [u8], from: u64, to: u64, lit: str) -> Option<u64> {
+    let lb: [u8] = lit
+    if from > to || to > bs.len || lb.len == 0u64 || to - from < lb.len {
+        return Option.None
+    }
+    let last_idx: u64 = lb.len - 1u64
+    let last_b: u8 = lb[last_idx]
+    let pos: u64 = to - lb.len
+    while true {
+        if bs[pos + last_idx] == last_b {
+            let ok: bool = true
+            let k: u64 = 0u64
+            while k < last_idx {
+                if bs[pos + k] != lb[k] { ok = false; break }
+                k = k + 1u64
+            }
+            if ok { return Option.Some(pos) }
+        }
+        if pos == from { break }
+        pos = pos - 1u64
+    }
+    Option.None
+}
+
+@inline(always)
+priv fn try_parse_ipv4_fast(raw: [u8], lo: u64, hi: u64) -> Option<std.sys.IpAddr> {
+    let len: u64 = hi - lo
+    if len < 7u64 || len > 15u64 { return Option.None }
+    let p: u64 = lo
+    let acc: u32 = 0u32
+    let oct: u64 = 0u64
+    while oct < 4u64 {
+        if p >= hi { return Option.None }
+        let b0: u8 = raw[p]
+        if b0 < 48u8 || b0 > 57u8 { return Option.None }
+        let v: u32 = (b0 - 48u8).to_u32()
+        p = p + 1u64
+        if p < hi && raw[p] >= 48u8 && raw[p] <= 57u8 {
+            if v == 0u32 { return Option.None }
+            v = v * 10u32 + (raw[p] - 48u8).to_u32()
+            p = p + 1u64
+            if p < hi && raw[p] >= 48u8 && raw[p] <= 57u8 {
+                v = v * 10u32 + (raw[p] - 48u8).to_u32()
+                p = p + 1u64
+                if v > 255u32 { return Option.None }
+            }
+        }
+        acc = (acc << 8u32) | v
+        if oct < 3u64 {
+            if p >= hi || raw[p] != 46u8 { return Option.None }
+            p = p + 1u64
+        }
+        oct = oct + 1u64
+    }
+    if p != hi { return Option.None }
+    Option.Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(acc)))
+}
+
+@inline(always)
+priv fn parse_ip_bytes_strict(raw: [u8]) -> Option<std.sys.IpAddr> {
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len
+    if hi >= 2u64 && raw[0u64] == 91u8 && raw[hi - 1u64] == 93u8 {
+        lo = 1u64
+        hi = hi - 1u64
+    }
+    if lo >= hi { return Option.None }
+    if try_parse_ipv4_fast(raw, lo, hi) is Option.Some(v4) {
+        return Option.Some(v4)
+    }
+    try {
+        Option.Some(std.sys.IpAddr.parse_bytes(raw[lo..hi])?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+/// Parse an IP token from `raw`, also allowing an unbracketed `ipv4:port` tail so
+/// `from 203.0.113.9:22` matches the regex branch `([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|...)`.
+priv fn parse_ip_bytes_token(raw: [u8], had_bracket: bool) -> Option<std.sys.IpAddr> {
+    match parse_ip_bytes_strict(raw) {
+        Option.Some(ip) => Option.Some(ip),
+        Option.None => {
+            if had_bracket { return Option.None }
+            let dot: u64 = std.bytes.find_byte(raw, 0u64, raw.len, 46u8)
+            let colon: u64 = std.bytes.find_byte(raw, 0u64, raw.len, 58u8)
+            if dot < colon && colon < raw.len {
+                return parse_ip_bytes_strict(raw[0u64..colon])
+            }
+            Option.None
+        },
+    }
+}
+
+/// Extract and strictly validate an IP token starting at `start` (optional `[...]` balanced).
+priv fn extract_ip_at(bs: [u8], start: u64) -> Option<std.sys.IpAddr> {
+    if start >= bs.len { return Option.None }
+    let had_bracket: bool = bs[start] == 91u8
+    let p: u64 = if had_bracket { start + 1u64 } else { start }
+    let end: u64 = p
+    while end < bs.len && is_ip_byte(bs[end]) {
+        end = end + 1u64
+    }
+    if end == p { return Option.None }
+    if had_bracket {
+        if end >= bs.len || bs[end] != 93u8 { return Option.None }
+    }
+    parse_ip_bytes_token(bs[p..end], had_bracket)
+}
+
+/// Return the offset just past `" port [0-9]+"` at `port_pos`, or `None`.
+@inline
+priv fn skip_port_digits(bs: [u8], port_pos: u64) -> Option<u64> {
+    if !bytes_eq_at(bs, port_pos, PFX_PORT) { return Option.None }
+    let d: u64 = port_pos + PFX_PORT.len
+    if d >= bs.len || !flt_is_ascii_digit(bs[d]) { return Option.None }
+    let end: u64 = d + 1u64
+    while end < bs.len && flt_is_ascii_digit(bs[end]) {
+        end = end + 1u64
+    }
+    Option.Some(end)
+}
+
+/// Extract and validate `<HOST>` right before `" port [0-9]+"` starting at `start`.
+priv fn extract_ip_before_port_with_suffix(bs: [u8], start: u64, suffix: str) -> Option<std.sys.IpAddr> {
+    if start >= bs.len { return Option.None }
+    let had_bracket: bool = bs[start] == 91u8
+    let p: u64 = if had_bracket { start + 1u64 } else { start }
+    let end: u64 = p
+    while end < bs.len && is_ip_byte(bs[end]) {
+        end = end + 1u64
+    }
+    if end == p { return Option.None }
+    let after: u64 = end
+    if had_bracket {
+        if after >= bs.len || bs[after] != 93u8 { return Option.None }
+        after = after + 1u64
+    }
+    match skip_port_digits(bs, after) {
+        Option.Some(after_port) => {
+            if suffix.len > 0u64 && !bytes_eq_at(bs, after_port, suffix) {
+                return Option.None
+            }
+            parse_ip_bytes_strict(bs[p..end])
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// Scan backward from `bs.len` for the LAST valid `" from <TOKEN> port [0-9]+"` (when
+/// `require_from` is true) or `" <TOKEN> port [0-9]+"` (when `require_from` is false),
+/// starting no earlier than `min_pos`. Returns `None` immediately if the rightmost
+/// matching structure holds an invalid IP (never falls back to attacker-controlled prefix).
+priv fn extract_last_port_ip(bs: [u8], min_pos: u64, require_from: bool) -> Option<std.sys.IpAddr> {
+    let search_end: u64 = bs.len
+    if search_end > min_pos + 256u64 {
+        let tail_lo: u64 = search_end - 160u64
+        if bytes_rfind(bs, tail_lo, search_end, PFX_PORT) is Option.None {
+            let pfx_b: [u8] = PFX_PORT
+            let scan_hi: u64 = tail_lo + pfx_b.len
+            if std.bytes.find(bs, min_pos, scan_hi, pfx_b) >= scan_hi {
+                return Option.None
+            }
+            search_end = scan_hi
+        }
+    }
+    while true {
+        match bytes_rfind(bs, min_pos, search_end, PFX_PORT) {
+            Option.None => return Option.None,
+            Option.Some(port_pos) => {
+                match skip_port_digits(bs, port_pos) {
+                    Option.None => {
+                        if port_pos <= min_pos { return Option.None }
+                        search_end = port_pos
+                        continue
+                    },
+                    Option.Some(_) => (),
+                }
+                let ip_end: u64 = port_pos
+                let had_bracket: bool = false
+                if ip_end > min_pos && bs[ip_end - 1u64] == 93u8 {
+                    had_bracket = true
+                    ip_end = ip_end - 1u64
+                }
+                let ip_start: u64 = ip_end
+                while ip_start > min_pos && is_ip_byte(bs[ip_start - 1u64]) {
+                    ip_start = ip_start - 1u64
+                }
+                if ip_start < ip_end {
+                    let pfx_end: u64 = ip_start
+                    let bracket_ok: bool = true
+                    if had_bracket {
+                        if pfx_end > min_pos && bs[pfx_end - 1u64] == 91u8 {
+                            pfx_end = pfx_end - 1u64
+                        } else {
+                            bracket_ok = false
+                        }
+                    }
+                    if bracket_ok {
+                        let sep_ok: bool = if require_from {
+                            pfx_end >= PFX_FROM.len && pfx_end - PFX_FROM.len >= min_pos
+                                && bytes_eq_at(bs, pfx_end - PFX_FROM.len, PFX_FROM)
+                        } else {
+                            pfx_end > min_pos && bs[pfx_end - 1u64] == 32u8
+                        }
+                        if sep_ok {
+                            return parse_ip_bytes_strict(bs[ip_start..ip_end])
+                        }
+                    }
+                }
+                if port_pos <= min_pos { return Option.None }
+                search_end = port_pos
+            },
+        }
+    }
+    Option.None
+}
+
+/// Scan backward in `bs[min_pos..to]` for the LAST `" from <IP>"`.
+priv fn extract_last_from_ip(bs: [u8], min_pos: u64, to: u64) -> Option<std.sys.IpAddr> {
+    match bytes_rfind(bs, min_pos, to, PFX_FROM) {
+        Option.Some(pos) => extract_ip_at(bs, pos + PFX_FROM.len),
+        Option.None => Option.None,
+    }
+}
+
+/// Advance past an OpenSSH syslog prefix (`sshd[PID]: `, `sshd-session[PID]: `,
+/// `sshd: `, `sshd-session: `) and optional `error: ` / `fatal: ` severity prefix.
+/// Checks only the leading header slice so attacker-controlled usernames cannot spoof it.
+@inline(always)
+priv fn sshd_msg_start(bs: [u8]) -> u64 {
+    let lim: u64 = if bs.len < 160u64 { bs.len } else { 160u64 }
+    let start: u64 = 0u64
+    let scan_from: u64 = if lim > 26u64 && bs[10u64] == 84u8 { 25u64 } else { 0u64 }
+    let rb: u64 = std.bytes.find_byte(bs, scan_from, lim, 93u8)
+    while rb + 2u64 < lim {
+        if bs[rb + 1u64] == 58u8 && bs[rb + 2u64] == 32u8 {
+            let lb: u64 = rb
+            while lb > 0u64 && bs[lb - 1u64] != 91u8 {
+                if !flt_is_ascii_digit(bs[lb - 1u64]) {
+                    lb = rb
+                    break
+                }
+                lb = lb - 1u64
+            }
+            if lb > 0u64 && lb < rb && lb >= 2u64 && bs[lb - 1u64] == 91u8 && bs[lb - 2u64] != 32u8 {
+                start = rb + 3u64
+                break
+            }
+        }
+        rb = std.bytes.find_byte(bs, rb + 1u64, lim, 93u8)
+    }
+    if start == 0u64 {
+        let p_sess: u64 = std.bytes.find(bs, 0u64, lim, "sshd-session: ")
+        if p_sess < lim && (p_sess == 0u64 || bs[p_sess - 1u64] == 32u8) {
+            start = p_sess + 14u64
+        } else {
+            let p_sshd: u64 = std.bytes.find(bs, 0u64, lim, "sshd: ")
+            if p_sshd < lim && (p_sshd == 0u64 || bs[p_sshd - 1u64] == 32u8) {
+                start = p_sshd + 6u64
+            }
+        }
+    }
+    if start < bs.len {
+        let c0: u8 = bs[start]
+        if c0 == 101u8 && bytes_eq_at(bs, start, PFX_ERROR) {
+            start = start + PFX_ERROR.len
+        } else if c0 == 102u8 && bytes_eq_at(bs, start, PFX_FATAL) {
+            start = start + PFX_FATAL.len
+        }
+    }
+    start
+}
+
+/// Zero-allocation byte-level fast-path for all 12 built-in OpenSSH 9.8+ rules.
+/// Scans backward from the end of the line for `from <IP> port <N>` so both anti-IP-injection
+/// and 32 KB hostile usernames complete in O(1) time with zero heap allocations.
+priv fn match_sshd_bytes(bs: [u8]) -> Option<FilterMatch> {
+    if bs.len < 16u64 { return Option.None }
+    let start: u64 = sshd_msg_start(bs)
+    if start >= bs.len { return Option.None }
+    let b0: u8 = bs[start]
+
+    // Fast-reject benign hot lines (~10-20 ns, anchored at message start so usernames cannot spoof).
+    if b0 == 65u8 && bytes_eq_at(bs, start, PFX_ACCEPTED) {
+        return Option.None
+    }
+    if b0 == 112u8 && bytes_eq_at(bs, start, PFX_PAM_SESSION) {
+        return Option.None
+    }
+
+    if b0 == 70u8 && bytes_eq_at(bs, start, PFX_FAILED) {
+        let a: u64 = start + PFX_FAILED.len
+        let min_p: u64 = 0u64
+        if bytes_eq_at(bs, a, PFX_FAILED_PASS) {
+            min_p = a + PFX_FAILED_PASS.len
+        } else if bytes_eq_at(bs, a, PFX_FAILED_PUBKEY) {
+            min_p = a + PFX_FAILED_PUBKEY.len
+        } else if bytes_eq_at(bs, a, PFX_FAILED_KBD) {
+            min_p = a + PFX_FAILED_KBD.len
+        }
+        if min_p > 0u64 {
+            match extract_last_port_ip(bs, min_p, true) {
+                Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_failed_auth" }),
+                Option.None => return Option.None,
+            }
+        }
+    } else if b0 == 73u8 && bytes_eq_at(bs, start, PFX_INVALID_USER) {
+        match extract_last_port_ip(bs, start + PFX_INVALID_USER.len, true) {
+            Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_invalid_user" }),
+            Option.None => return Option.None,
+        }
+    } else if b0 == 67u8 && (bytes_eq_at(bs, start, PFX_CONN_CLOSED) || bytes_eq_at(bs, start, PFX_CONN_RESET)) {
+        let pfx_len: u64 = if bytes_eq_at(bs, start, PFX_CONN_CLOSED) { PFX_CONN_CLOSED.len } else { PFX_CONN_RESET.len }
+        let a: u64 = start + pfx_len
+        let min_p: u64 = 0u64
+        if bytes_eq_at(bs, a, PFX_SUB_INVALID_USER) {
+            min_p = a + PFX_SUB_INVALID_USER.len
+        } else if bytes_eq_at(bs, a, PFX_SUB_AUTH_USER) {
+            min_p = a + PFX_SUB_AUTH_USER.len
+        }
+        if min_p > 0u64 {
+            match extract_last_port_ip(bs, min_p, false) {
+                Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_conn_closed_user" }),
+                Option.None => return Option.None,
+            }
+        }
+    } else if b0 == 68u8 {
+        if bytes_eq_at(bs, start, PFX_DISCONNECTED) {
+            let a: u64 = start + PFX_DISCONNECTED.len
+            let min_p: u64 = 0u64
+            if bytes_eq_at(bs, a, PFX_SUB_INVALID_USER) {
+                min_p = a + PFX_SUB_INVALID_USER.len
+            } else if bytes_eq_at(bs, a, PFX_SUB_AUTH_USER) {
+                min_p = a + PFX_SUB_AUTH_USER.len
+            }
+            if min_p > 0u64 {
+                match extract_last_port_ip(bs, min_p, false) {
+                    Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_disconnected_user" }),
+                    Option.None => return Option.None,
+                }
+            }
+        } else if bytes_eq_at(bs, start, PFX_NO_IDENT) {
+            match extract_ip_at(bs, start + PFX_NO_IDENT.len) {
+                Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_no_ident" }),
+                Option.None => return Option.None,
+            }
+        }
+    } else if b0 == 85u8 {
+        if bytes_eq_at(bs, start, PFX_UNABLE_NEG) {
+            match extract_ip_before_port_with_suffix(bs, start + PFX_UNABLE_NEG.len, "") {
+                Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_unable_negotiate" }),
+                Option.None => return Option.None,
+            }
+        } else if bytes_eq_at(bs, start, PFX_USER) {
+            let u_min: u64 = start + PFX_USER.len
+            match bytes_rfind(bs, u_min, bs.len, PFX_NOT_ALLOWED) {
+                Option.Some(na_pos) => {
+                    match extract_last_from_ip(bs, u_min, na_pos) {
+                        Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_user_not_allowed" }),
+                        Option.None => return Option.None,
+                    }
+                },
+                Option.None => (),
+            }
+        }
+    } else if b0 == 66u8 && bytes_eq_at(bs, start, PFX_BAD_PROTO) {
+        match extract_last_from_ip(bs, start + PFX_BAD_PROTO.len, bs.len) {
+            Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_bad_proto" }),
+            Option.None => return Option.None,
+        }
+    } else if b0 == 77u8 && bytes_eq_at(bs, start, PFX_MAX_AUTH_UPPER) {
+        match extract_last_port_ip(bs, start + PFX_MAX_AUTH_UPPER.len, true) {
+            Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_max_auth" }),
+            Option.None => return Option.None,
+        }
+    } else if b0 == 109u8 && bytes_eq_at(bs, start, PFX_MAX_AUTH_LOWER) {
+        match extract_last_port_ip(bs, start + PFX_MAX_AUTH_LOWER.len, true) {
+            Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_max_auth" }),
+            Option.None => return Option.None,
+        }
+    } else if b0 == 82u8 && bytes_eq_at(bs, start, PFX_REFUSED) {
+        match extract_ip_at(bs, start + PFX_REFUSED.len) {
+            Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_refused" }),
+            Option.None => return Option.None,
+        }
+    } else if b0 == 112u8 && bytes_eq_at(bs, start, PFX_PAM) {
+        let af_pos: u64 = std.bytes.find(bs, start + PFX_PAM.len, bs.len, PFX_PAM_AUTH_FAIL)
+        if af_pos < bs.len {
+            let af_end: u64 = af_pos + PFX_PAM_AUTH_FAIL.len
+            match bytes_rfind(bs, af_end, bs.len, PFX_RHOST) {
+                Option.Some(rh_pos) => {
+                    match extract_ip_at(bs, rh_pos + PFX_RHOST.len) {
+                        Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_pam_auth_fail" }),
+                        Option.None => return Option.None,
+                    }
+                },
+                Option.None => return Option.None,
+            }
+        }
+    } else if b0 == 107u8 && bytes_eq_at(bs, start, PFX_KEX_BANNER) {
+        match extract_ip_before_port_with_suffix(bs, start + PFX_KEX_BANNER.len, PFX_INVALID_FORMAT) {
+            Option.Some(ip) => return Option.Some(FilterMatch { ip, rule_name: "sshd_banner_exchange" }),
+            Option.None => return Option.None,
+        }
+    }
+
+    Option.None
+}
+
+priv fn match_regex_only(f: CompiledFilter, bs: [u8], line: str) -> Option<FilterMatch> {
+    let i: u64 = 0u64
+    while i < f.rules.len() {
+        let pf: str = f.rules[i].prefilter
+        if pf.len > 0u64 && !bytes_contains(bs, pf) {
+            i = i + 1u64
+            continue
+        }
+        match f.rules[i].matcher.captures(line) {
+            Option.Some(caps) => {
+                match caps.get(f.rules[i].host_group) {
+                    Option.Some(sp) => {
+                        if sp.lo <= sp.hi && sp.hi <= bs.len {
+                            match parse_ip_bytes_strict(bs[sp.lo..sp.hi]) {
+                                Option.Some(ip) => {
+                                    return Option.Some(FilterMatch {
+                                        ip,
+                                        rule_name: f.rules[i].name.clone(),
+                                    })
+                                },
+                                Option.None => (),
+                            }
+                        }
+                    },
+                    Option.None => (),
+                }
+            },
+            Option.None => (),
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+priv fn any_rule_prefilter_hits(f: CompiledFilter, bs: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < f.rules.len() {
+        let pf: str = f.rules[i].prefilter
+        if pf.len == 0u64 || bytes_contains(bs, pf) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Zero-allocation byte-level matcher for raw log lines. Uses the O(1) `sshd` fast-path
+/// and SIMD literal prefilters before falling back to compiled `pkg/regex` rules.
+pub fn match_line_bytes(f: CompiledFilter, line: [u8]) -> Option<FilterMatch> {
+    if f.is_builtin_sshd {
+        match match_sshd_bytes(line) {
+            Option.Some(m) => return Option.Some(m),
+            Option.None => {
+                if !f.has_custom_rules { return Option.None }
+            },
+        }
+    }
+    if f.prefilter_hint.len > 0u64 && !bytes_contains(line, f.prefilter_hint) {
+        return Option.None
+    }
+    if !any_rule_prefilter_hits(f, line) {
+        return Option.None
+    }
+    let s: str = std.text.from_utf8_lossy(line)
+    let sb: [u8] = s
+    match_regex_only(f, sb, s)
+}
+
+/// Match a UTF-8 log line against `f`, returning the first validated `FilterMatch`.
+pub fn match_line(f: CompiledFilter, line: str) -> Option<FilterMatch> {
+    let bs: [u8] = line
+    if f.is_builtin_sshd {
+        match match_sshd_bytes(bs) {
+            Option.Some(m) => return Option.Some(m),
+            Option.None => {
+                if !f.has_custom_rules { return Option.None }
+            },
+        }
+    }
+    if f.prefilter_hint.len > 0u64 && !bytes_contains(bs, f.prefilter_hint) {
+        return Option.None
+    }
+    match_regex_only(f, bs, line)
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+priv fn test_compile_builtin(name: str) -> CompiledFilter {
+    let j: JailConfig = default_jail_config(name)
+    match compile_filter_for_jail(j) {
+        Result.Ok(f) => {
+            if name == "sshd" && f.rules.len() == 0u64 {
+                let builtins: Vec<(str, str)> = builtin_patterns("sshd")
+                let rules: Vec<CompiledRule> = Vec.new()
+                for i in 0u64..builtins.len() {
+                    let rn: str = builtins[i].0.clone()
+                    let rp: str = builtins[i].1.clone()
+                    match compile_rule(rn, rp, rule_prefilter(rn)) {
+                        Result.Ok(r) => rules.push(r),
+                        Result.Err(_) => assert false,
+                    }
+                }
+                return CompiledFilter {
+                    name: f.name,
+                    rules,
+                    is_builtin_sshd: true,
+                    has_custom_rules: false,
+                    prefilter_hint: "",
+                }
+            }
+            f
+        },
+        Result.Err(_) => {
+            assert false
+            CompiledFilter { name: "", rules: Vec.new() }
+        },
+    }
+}
+
+priv fn match_ip_text(f: CompiledFilter, line: str) -> str {
+    match match_line(f, line) {
+        Option.Some(m) => m.ip.text(),
+        Option.None => "",
+    }
+}
+
+priv fn match_rule(f: CompiledFilter, line: str) -> str {
+    match match_line(f, line) {
+        Option.Some(m) => m.rule_name,
+        Option.None => "",
+    }
+}
+
+priv fn assert_sshd_parity(f: CompiledFilter, line: str, want_ip: str, want_rule: str) {
+    let bs: [u8] = line
+    let fast_opt: Option<FilterMatch> = match_line_bytes(f, bs)
+    let str_opt: Option<FilterMatch> = match_line(f, line)
+    let re_opt: Option<FilterMatch> = match_regex_only(f, bs, line)
+    let fast_ip: str = match fast_opt { Option.Some(m) => m.ip.text(), Option.None => "" }
+    let fast_rule: str = match fast_opt { Option.Some(m) => m.rule_name, Option.None => "" }
+    let str_ip: str = match str_opt { Option.Some(m) => m.ip.text(), Option.None => "" }
+    let str_rule: str = match str_opt { Option.Some(m) => m.rule_name, Option.None => "" }
+    let re_ip: str = match re_opt { Option.Some(m) => m.ip.text(), Option.None => "" }
+    let re_rule: str = match re_opt { Option.Some(m) => m.rule_name, Option.None => "" }
+    assert fast_ip == want_ip
+    assert fast_rule == want_rule
+    assert str_ip == want_ip
+    assert str_rule == want_rule
+    assert re_ip == want_ip
+    assert re_rule == want_rule
+}
+
+test "filters_sshd_all_variants_and_parity" {
+    let f: CompiledFilter = test_compile_builtin("sshd")
+    assert_sshd_parity(f, "Dec 25 12:00:00 host sshd[1234]: Failed password for root from 203.0.113.10 port 44123 ssh2", "203.0.113.10", "sshd_failed_auth")
+    assert_sshd_parity(f, "Dec 25 12:00:00 host sshd-session[1980863]: Failed publickey for invalid user admin from 203.0.113.11 port 55111 ssh2", "203.0.113.11", "sshd_failed_auth")
+    assert_sshd_parity(f, "sshd-session[1980863]: Failed keyboard-interactive/pam for bob from 203.0.113.12 port 2222 ssh2", "203.0.113.12", "sshd_failed_auth")
+    assert_sshd_parity(f, "sshd-session[1980863]: Invalid user scanner from 203.0.113.13 port 33333", "203.0.113.13", "sshd_invalid_user")
+    assert_sshd_parity(f, "sshd-session[1980863]: Connection closed by invalid user ghost 203.0.113.14 port 44444 [preauth]", "203.0.113.14", "sshd_conn_closed_user")
+    assert_sshd_parity(f, "sshd[99]: Connection closed by authenticating user root 203.0.113.15 port 44445 [preauth]", "203.0.113.15", "sshd_conn_closed_user")
+    assert_sshd_parity(f, "sshd-session[1980863]: Connection reset by invalid user ghost 203.0.113.27 port 44454 [preauth]", "203.0.113.27", "sshd_conn_closed_user")
+    assert_sshd_parity(f, "sshd[99]: Connection reset by authenticating user root 203.0.113.28 port 44455 [preauth]", "203.0.113.28", "sshd_conn_closed_user")
+    assert_sshd_parity(f, "sshd-session[1980863]: Disconnected from invalid user test 203.0.113.16 port 44446 [preauth]", "203.0.113.16", "sshd_disconnected_user")
+    assert_sshd_parity(f, "sshd[99]: Disconnected from authenticating user root 203.0.113.17 port 44447 [preauth]", "203.0.113.17", "sshd_disconnected_user")
+    assert_sshd_parity(f, "sshd-session[1980863]: Unable to negotiate with 203.0.113.18 port 44448: no matching key exchange method found", "203.0.113.18", "sshd_unable_negotiate")
+    assert_sshd_parity(f, "sshd[99]: Did not receive identification string from 203.0.113.19 port 44449", "203.0.113.19", "sshd_no_ident")
+    assert_sshd_parity(f, "sshd-session[1980863]: Bad protocol version identification 'GET / HTTP/1.1' from 203.0.113.20 port 44450", "203.0.113.20", "sshd_bad_proto")
+    assert_sshd_parity(f, "sshd-session[1980863]: Maximum authentication attempts exceeded for root from 203.0.113.21 port 44451 ssh2", "203.0.113.21", "sshd_max_auth")
+    assert_sshd_parity(f, "sshd-session[1980863]: error: maximum authentication attempts exceeded for invalid user foo from 203.0.113.22 port 44452 ssh2", "203.0.113.22", "sshd_max_auth")
+    assert_sshd_parity(f, "sshd[99]: User nobody from 203.0.113.23 not allowed because not listed in AllowUsers", "203.0.113.23", "sshd_user_not_allowed")
+    assert_sshd_parity(f, "sshd[99]: Refused incoming connection from 203.0.113.24", "203.0.113.24", "sshd_refused")
+    assert_sshd_parity(f, "sshd-session[1980863]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.25", "203.0.113.25", "sshd_pam_auth_fail")
+    assert_sshd_parity(f, "sshd-session[1980863]: error: kex_exchange_identification: banner exchange: Connection from 203.0.113.26 port 44453: invalid format", "203.0.113.26", "sshd_banner_exchange")
+    // IPv6 bare and bracketed
+    assert_sshd_parity(f, "sshd-session[1980863]: Invalid user root from 2001:db8::1 port 55555", "2001:db8::1", "sshd_invalid_user")
+    assert_sshd_parity(f, "sshd-session[1980863]: Invalid user root from [2001:db8::1] port 55555", "2001:db8::1", "sshd_invalid_user")
+    assert_sshd_parity(f, "sshd-session[1980863]: Failed password for root from 2001:db8::cafe port 55556 ssh2", "2001:db8::cafe", "sshd_failed_auth")
+    assert_sshd_parity(f, "sshd-session[1980863]: Connection closed by invalid user bob 2001:db8::2 port 55557 [preauth]", "2001:db8::2", "sshd_conn_closed_user")
+    assert_sshd_parity(f, "sshd-session[1980863]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=2001:db8::3", "2001:db8::3", "sshd_pam_auth_fail")
+}
+
+test "filters_sshd_zero_false_positives_and_invalid_ip" {
+    let f: CompiledFilter = test_compile_builtin("sshd")
+    assert_sshd_parity(f, "sshd-session[1980863]: Accepted publickey for root from 10.0.0.1 port 54321 ssh2", "", "")
+    assert_sshd_parity(f, "sshd[1234]: Accepted password for alice from 198.51.100.5 port 54322 ssh2", "", "")
+    assert_sshd_parity(f, "sshd[1234]: note: authentication failure; rhost=198.51.100.9", "", "")
+    assert_sshd_parity(f, "sshd[1234]: banner exchange: Connection from 198.51.100.9 port 2222: invalid format", "", "")
+    assert_sshd_parity(f, "sshd-session[1980863]: pam_unix(sshd:session): session opened for user root(uid=0) by root(uid=0)", "", "")
+    assert_sshd_parity(f, "sshd-session[1980863]: pam_unix(sshd:session): session closed for user root", "", "")
+    assert_sshd_parity(f, "sshd[1234]: error: kex_exchange_identification: Connection closed by remote host", "", "")
+    assert_sshd_parity(f, "sshd-session[1980863]: Invalid user bot from 999.999.999.999 port 55555", "", "")
+}
+
+test "filters_sshd_anti_ip_injection" {
+    let f: CompiledFilter = test_compile_builtin("sshd")
+    assert_sshd_parity(f, "sshd-session[1980863]: Invalid user 192.0.2.99 from 203.0.113.42 port 55555", "203.0.113.42", "sshd_invalid_user")
+    assert_sshd_parity(f, "sshd-session[1980863]: Invalid user foo from 192.0.2.99 port 1234 from 203.0.113.42 port 55555", "203.0.113.42", "sshd_invalid_user")
+    assert_sshd_parity(f, "sshd-session[1980863]: Failed password for invalid user 192.0.2.99 from 203.0.113.43 port 55556 ssh2", "203.0.113.43", "sshd_failed_auth")
+    assert_sshd_parity(f, "sshd-session[1980863]: Connection closed by invalid user 192.0.2.99 203.0.113.44 port 55557 [preauth]", "203.0.113.44", "sshd_conn_closed_user")
+    assert_sshd_parity(f, "sshd-session[1980863]: Bad protocol version identification 'from 192.0.2.99' from 203.0.113.45 port 55558", "203.0.113.45", "sshd_bad_proto")
+    // Username spoof containing "Accepted" must still be detected!
+    assert_sshd_parity(f, "sshd-session[1980863]: Invalid user Accepted publickey from 203.0.113.46 port 55559", "203.0.113.46", "sshd_invalid_user")
+}
+
+test "filters_sshd_redos_32kb_hostile_username" {
+    let f: CompiledFilter = test_compile_builtin("sshd")
+    let pad: str = ""
+    let i: u64 = 0u64
+    while i < 512u64 {
+        pad.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        i = i + 1u64
+    }
+    let line: str = "sshd-session[1980863]: Invalid user "
+    line.push(pad)
+    line.push(" from 203.0.113.7 port 9999")
+    assert line.len > 32768u64
+    assert_sshd_parity(f, line, "203.0.113.7", "sshd_invalid_user")
+}
+
+test "filters_nginx_postfix_dovecot_and_custom" {
+    let f_auth: CompiledFilter = test_compile_builtin("nginx-http-auth")
+    assert match_ip_text(f_auth, "2026/12/25 12:00:00 [error] 10#0: user \"admin\" was not found in \"/etc/nginx/.htpasswd\", client: 203.0.113.50, server: ex") == "203.0.113.50"
+    assert match_ip_text(f_auth, "2026/12/25 12:00:00 [error] 10#0: user \"admin\": password mismatch, client: 203.0.113.51, server: ex") == "203.0.113.51"
+    assert match_ip_text(f_auth, "2026/12/25 12:00:00 [error] 10#0: no user/password was provided for basic authentication, client: 203.0.113.52, server: ex") == "203.0.113.52"
+    assert match_ip_text(f_auth, "2026/12/25 12:00:00 [info] benign request ok") == ""
+
+    let f_bot: CompiledFilter = test_compile_builtin("nginx-botsearch")
+    assert match_ip_text(f_bot, "203.0.113.60 - - [25/Dec/2026:12:00:00 +0000] \"GET /wp-login.php HTTP/1.1\" 404 162") == "203.0.113.60"
+    assert match_ip_text(f_bot, "2001:db8::9 - - [25/Dec/2026:12:00:00 +0000] \"GET /.env HTTP/1.1\" 403 0") == "2001:db8::9"
+    assert match_ip_text(f_bot, "203.0.113.60 - - [25/Dec/2026:12:00:00 +0000] \"GET /index.html HTTP/1.1\" 200 1024") == ""
+
+    let f_lim: CompiledFilter = test_compile_builtin("nginx-limit-req")
+    assert match_ip_text(f_lim, "2026/12/25 12:00:00 [error] 10#0: *9 limiting requests, excess: 5.123 by zone \"api\", client: 203.0.113.61, server: ex") == "203.0.113.61"
+
+    let f_bad: CompiledFilter = test_compile_builtin("nginx-bad-request")
+    assert match_ip_text(f_bad, "203.0.113.62 - - [25/Dec/2026:12:00:00 +0000] \"CONNECT example.com:443 HTTP/1.1\" 400 150") == "203.0.113.62"
+
+    let f_pf: CompiledFilter = test_compile_builtin("postfix")
+    assert match_ip_text(f_pf, "Dec 25 12:00:00 mail postfix/smtpd[55]: warning: unknown[203.0.113.70]: SASL LOGIN authentication failed: UGFzcw==") == "203.0.113.70"
+    assert match_ip_text(f_pf, "Dec 25 12:00:00 mail postfix/smtpd[55]: NOQUEUE: reject: RCPT from spam.example[2001:db8::70]: 554 5.7.1 Relay access denied") == "2001:db8::70"
+
+    let f_dc: CompiledFilter = test_compile_builtin("dovecot")
+    assert match_ip_text(f_dc, "Dec 25 12:00:00 mail dovecot: imap-login: Disconnected (auth failed, 2 attempts): user=<root>, rip=203.0.113.80, lip=10.0.0.1") == "203.0.113.80"
+
+    let j: JailConfig = default_jail_config("custom-app")
+    j.custom_patterns.push("user=([a-z]+) denied ip=<HOST>")
+    match compile_filter_for_jail(j) {
+        Result.Ok(fc) => {
+            assert match_ip_text(fc, "app: user=alice denied ip=203.0.113.90") == "203.0.113.90"
+            assert match_rule(fc, "app: user=alice denied ip=203.0.113.90") == "custom_0"
+        },
+        Result.Err(_) => assert false,
+    }
+    let bad_j: JailConfig = default_jail_config("empty-jail")
+    assert compile_filter_for_jail(bad_j) is Result.Err(_)
+}

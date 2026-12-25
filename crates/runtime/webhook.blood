@@ -1,0 +1,315 @@
+namespace cw_runtime;
+
+/// Dispatches structured ban and subnet-escalation notifications to an HTTP/HTTPS webhook URL
+/// (compatible with Slack, Discord, and generic JSON webhook receivers).
+///
+/// Single-IP bans are rate-limited to at most one delivery per `min_interval_s` (accumulating
+/// `suppressed_count`), while subnet escalations always dispatch immediately unless a 10-second
+/// circuit-breaker cooldown is active after repeated delivery errors.
+pub struct WebhookDispatcher {
+    pub url: str,
+    pub min_interval_s: u64,
+    pub last_sent_s: u64,
+    pub has_sent: bool,
+    pub suppressed_count: u64,
+    pub consecutive_errors: u32,
+    pub last_error_s: u64,
+    pub has_error: bool,
+}
+
+priv const WEBHOOK_ERROR_COOLDOWN_S: u64 = 10u64;
+priv const WEBHOOK_ERROR_THRESHOLD: u32 = 3u32;
+
+/// Construct a new `WebhookDispatcher`. Passing an empty `url` disables outbound delivery.
+pub fn WebhookDispatcher.new(url: str, min_interval_s: u64) -> WebhookDispatcher {
+    WebhookDispatcher {
+        url: url.clone(),
+        min_interval_s,
+        last_sent_s: 0u64,
+        has_sent: false,
+        suppressed_count: 0u64,
+        consecutive_errors: 0u32,
+        last_error_s: 0u64,
+        has_error: false,
+    }
+}
+
+priv fn hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let n: u64 = s.len
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower((b >> 4u8) & 15u8))
+            out.push_byte(hex_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn wh_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    push_json_escaped(mut out, s)
+    out.push_byte(34u8)
+}
+
+/// Format a ban or subnet-escalation event as a JSON payload compatible with Slack, Discord,
+/// and generic structured webhook consumers.
+pub fn build_webhook_payload(
+    rec: cw_core.BanRecord,
+    is_subnet_escalation: bool,
+    trigger_count: u32,
+    suppressed_count: u64,
+) -> str {
+    let target_s: str = cw_core.cidr_text(rec.target)
+    let duration_s: u64 = if rec.expires_at_s >= rec.banned_at_s {
+        rec.expires_at_s - rec.banned_at_s
+    } else {
+        0u64
+    }
+    let event_s: str = if is_subnet_escalation { "subnet_ban" } else { "ban" }
+    let is_sub_flag: bool = is_subnet_escalation || rec.is_subnet
+
+    let summary: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    if is_subnet_escalation {
+        summary.push_str("[clotwall] SUBNET BAN ")
+        summary.push_str(target_s)
+        summary.push_str(" in jail ")
+        summary.push_str(rec.jail)
+        summary.push_str(" (")
+        summary.push_u64(trigger_count.to_u64())
+        summary.push_str(" hosts, ")
+        summary.push_u64(duration_s)
+        summary.push_str("s): ")
+        summary.push_str(rec.reason)
+    } else {
+        summary.push_str("[clotwall] BAN ")
+        summary.push_str(target_s)
+        summary.push_str(" in jail ")
+        summary.push_str(rec.jail)
+        summary.push_str(" (offense #")
+        summary.push_u64(rec.offense_count.to_u64())
+        summary.push_str(", ")
+        summary.push_u64(duration_s)
+        summary.push_str("s): ")
+        summary.push_str(rec.reason)
+    }
+    if suppressed_count > 0u64 {
+        summary.push_str(" (+")
+        summary.push_u64(suppressed_count)
+        summary.push_str(" suppressed)")
+    }
+    let summary_text: str = std.bytes.Bytes.into_str_lossy(move summary)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"text\":")
+    wh_push_json_str(mut out, summary_text)
+    out.push_str(",\"event\":")
+    wh_push_json_str(mut out, event_s)
+    out.push_str(",\"jail\":")
+    wh_push_json_str(mut out, rec.jail)
+    out.push_str(",\"target\":")
+    wh_push_json_str(mut out, target_s)
+    out.push_str(",\"is_subnet\":")
+    if is_sub_flag { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"offense_count\":")
+    out.push_u64(rec.offense_count.to_u64())
+    out.push_str(",\"trigger_count\":")
+    out.push_u64(trigger_count.to_u64())
+    out.push_str(",\"duration_s\":")
+    out.push_u64(duration_s)
+    out.push_str(",\"reason\":")
+    wh_push_json_str(mut out, rec.reason)
+    out.push_str(",\"suppressed_since_last\":")
+    out.push_u64(suppressed_count)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Pure rate-limit and circuit-breaker check used by `notify_ban` and unit tests.
+pub fn webhook_should_send(
+    w: WebhookDispatcher,
+    is_subnet_escalation: bool,
+    now_s: u64,
+) -> bool {
+    if w.url.len == 0u64 {
+        return false
+    }
+    if w.has_error
+        && w.consecutive_errors >= WEBHOOK_ERROR_THRESHOLD
+        && now_s >= w.last_error_s
+        && (now_s - w.last_error_s) < WEBHOOK_ERROR_COOLDOWN_S
+    {
+        return false
+    }
+    if is_subnet_escalation {
+        return true
+    }
+    if w.has_sent
+        && w.min_interval_s > 0u64
+        && now_s >= w.last_sent_s
+        && (now_s - w.last_sent_s) < w.min_interval_s
+    {
+        return false
+    }
+    true
+}
+
+/// Pure state update for a skipped/suppressed notification (used by `notify_ban` and unit tests).
+pub fn webhook_record_suppressed(mut w: WebhookDispatcher) {
+    w.suppressed_count = w.suppressed_count + 1u64
+}
+
+/// Pure state update after a successful webhook HTTP 2xx response.
+pub fn webhook_record_success(mut w: WebhookDispatcher, now_s: u64) {
+    w.last_sent_s = now_s
+    w.has_sent = true
+    w.suppressed_count = 0u64
+    w.consecutive_errors = 0u32
+    w.has_error = false
+}
+
+/// Pure state update after a failed webhook delivery (network error or non-2xx status).
+pub fn webhook_record_error(mut w: WebhookDispatcher, now_s: u64) {
+    w.consecutive_errors = w.consecutive_errors + 1u32
+    w.last_error_s = now_s
+    w.has_error = true
+    w.suppressed_count = w.suppressed_count + 1u64
+}
+
+/// Send a ban or subnet-escalation webhook POST with tight timeouts.
+/// No-op if `w.url` is empty. All HTTP and transport errors are swallowed gracefully so alert
+/// delivery can never crash or block the enforcement loop indefinitely.
+pub fn WebhookDispatcher.notify_ban(
+    mut w: WebhookDispatcher,
+    rec: cw_core.BanRecord,
+    is_subnet_escalation: bool,
+    trigger_count: u32,
+    now_s: u64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    if w.url.len == 0u64 {
+        return
+    }
+    if !webhook_should_send(w, is_subnet_escalation, now_s) {
+        webhook_record_suppressed(mut w)
+        return
+    }
+    let payload: str = build_webhook_payload(rec, is_subnet_escalation, trigger_count, w.suppressed_count)
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: 3000u64,
+        headers_ms: 5000u64,
+        total_ms: 5000u64,
+        idle_ms: 5000u64,
+    }
+    let ok: bool = provide { std.sys.Dns.Live, http.DnsLookup, std.sys.Poll.Live, std.sys.TlsRoots.Live } {
+        provide { http.ClientFetch(fetch_cfg) } {
+            let req: http.ClientRequest = http.ClientRequest.post(w.url)
+                .with_json_body(payload)
+                .with_timeout(timeout)
+            try {
+                let resp: http.ClientResponse = http.Client.execute(req)?
+                resp.is_ok()
+            } catch {
+                _ => false,
+            }
+        }
+    }
+    if ok {
+        webhook_record_success(mut w, now_s)
+    } else {
+        webhook_record_error(mut w, now_s)
+    }
+}
+
+priv fn make_test_ban(is_subnet: bool, reason: str) -> cw_core.BanRecord {
+    cw_core.BanRecord {
+        jail: "sshd",
+        target: cw_core.Cidr {
+            addr: std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr: 0xc000_0201u32 }),
+            prefix: if is_subnet { 24u8 } else { 32u8 },
+        },
+        is_subnet,
+        banned_at_s: 1000u64,
+        expires_at_s: 4600u64,
+        offense_count: 5u32,
+        reason: reason.clone(),
+    }
+}
+
+test "cw_webhook_payload_single_ban" {
+    let rec: cw_core.BanRecord = make_test_ban(false, "bad \"user\"\\line\n")
+    let payload: str = build_webhook_payload(rec, false, 1u32, 3u64)
+    std.test.assert_msg(std.text.contains(payload, "\"event\":\"ban\""), "event should be ban")
+    std.test.assert_msg(std.text.contains(payload, "\"jail\":\"sshd\""), "jail should be sshd")
+    std.test.assert_msg(std.text.contains(payload, "\"target\":\"192.0.2.1/32\"") || std.text.contains(payload, "\"target\":\"192.0.2.1\""), "target should match ip")
+    std.test.assert_msg(std.text.contains(payload, "\"is_subnet\":false"), "is_subnet should be false")
+    std.test.assert_msg(std.text.contains(payload, "\"offense_count\":5"), "offense_count should be 5")
+    std.test.assert_msg(std.text.contains(payload, "\"duration_s\":3600"), "duration_s should be 3600")
+    std.test.assert_msg(std.text.contains(payload, "\"suppressed_since_last\":3"), "suppressed count should be 3")
+    std.test.assert_msg(std.text.contains(payload, "\\\"user\\\"\\\\line\\n"), "reason should be JSON escaped")
+    std.test.assert_msg(std.text.contains(payload, "(+3 suppressed)"), "text should include suppressed count")
+}
+
+test "cw_webhook_payload_subnet_escalation" {
+    let rec: cw_core.BanRecord = make_test_ban(true, "distributed brute force")
+    let payload: str = build_webhook_payload(rec, true, 4u32, 0u64)
+    std.test.assert_msg(std.text.contains(payload, "\"event\":\"subnet_ban\""), "event should be subnet_ban")
+    std.test.assert_msg(std.text.contains(payload, "\"is_subnet\":true"), "is_subnet should be true")
+    std.test.assert_msg(std.text.contains(payload, "SUBNET BAN"), "text should announce SUBNET BAN")
+    std.test.assert_msg(std.text.contains(payload, "\"trigger_count\":4"), "trigger_count should be 4")
+    std.test.assert_msg(std.text.contains(payload, "\"suppressed_since_last\":0"), "suppressed should be 0")
+}
+
+test "cw_webhook_rate_limit_and_circuit_breaker" {
+    let empty: WebhookDispatcher = WebhookDispatcher.new("", 60u64)
+    std.test.assert_msg(!webhook_should_send(empty, false, 100u64), "empty url never sends")
+    std.test.assert_msg(!webhook_should_send(empty, true, 100u64), "empty url never sends subnet")
+
+    let w: WebhookDispatcher = WebhookDispatcher.new("http://127.0.0.1:9999/hook", 60u64)
+    std.test.assert_msg(webhook_should_send(w, false, 100u64), "first ban sends")
+    webhook_record_success(mut w, 100u64)
+    std.test.assert_msg(!webhook_should_send(w, false, 120u64), "second ban inside interval suppressed")
+    webhook_record_suppressed(mut w)
+    std.test.assert_msg(w.suppressed_count == 1u64, "suppressed counter increments")
+    std.test.assert_msg(webhook_should_send(w, true, 120u64), "subnet escalation bypasses rate limit")
+    std.test.assert_msg(webhook_should_send(w, false, 160u64), "ban after interval sends")
+
+    webhook_record_error(mut w, 200u64)
+    webhook_record_error(mut w, 201u64)
+    std.test.assert_msg(webhook_should_send(w, true, 202u64), "below error threshold still sends")
+    webhook_record_error(mut w, 202u64)
+    std.test.assert_msg(!webhook_should_send(w, true, 205u64), "circuit breaker blocks during 10s cooldown")
+    std.test.assert_msg(webhook_should_send(w, true, 212u64), "circuit breaker opens after 10s cooldown")
+    webhook_record_success(mut w, 212u64)
+    std.test.assert_msg(w.consecutive_errors == 0u32 && w.suppressed_count == 0u64, "success resets counters")
+}

@@ -1,0 +1,10 @@
+.blood/
+std/
+pkg/
+target/
+*.db
+*.db-wal
+*.db-shm
+/clotwall
+__pycache__/
+*.pyc

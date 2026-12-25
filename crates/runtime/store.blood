@@ -1,0 +1,530 @@
+namespace cw_runtime;
+
+priv const AUDIT_RETENTION_S: u64 = 2_592_000u64;
+priv const MAX_I64_AS_U64: u64 = 9_223_372_036_854_775_807u64;
+priv const MAX_I64: i64 = 9_223_372_036_854_775_807i64;
+priv const MAX_U32_AS_I64: i64 = 4_294_967_295i64;
+
+priv const SQL_CREATE_ACTIVE_BANS: str = "CREATE TABLE IF NOT EXISTS active_bans (jail TEXT NOT NULL, target TEXT NOT NULL, is_subnet INTEGER NOT NULL, banned_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, offense_count INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (jail, target))";
+
+priv const SQL_CREATE_OFFENDER_HISTORY: str = "CREATE TABLE IF NOT EXISTS offender_history (ip TEXT PRIMARY KEY, offense_count INTEGER NOT NULL, last_banned_at INTEGER NOT NULL, last_jail TEXT NOT NULL)";
+
+priv const SQL_CREATE_AUDIT_LOG: str = "CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, action TEXT NOT NULL, jail TEXT NOT NULL, target TEXT NOT NULL, duration_s INTEGER NOT NULL, reason TEXT NOT NULL)";
+
+priv const SQL_CREATE_AUDIT_TS_INDEX: str = "CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts)";
+
+priv const SQL_UPSERT_ACTIVE_BAN: str = "INSERT OR REPLACE INTO active_bans (jail, target, is_subnet, banned_at, expires_at, offense_count, reason) VALUES (?, ?, ?, ?, ?, ?, ?)";
+
+priv const SQL_UPSERT_OFFENDER_HISTORY: str = "INSERT INTO offender_history (ip, offense_count, last_banned_at, last_jail) VALUES (?, ?, ?, ?) ON CONFLICT(ip) DO UPDATE SET offense_count = CASE WHEN excluded.offense_count > offender_history.offense_count THEN excluded.offense_count ELSE offender_history.offense_count END, last_banned_at = CASE WHEN excluded.last_banned_at > offender_history.last_banned_at THEN excluded.last_banned_at ELSE offender_history.last_banned_at END, last_jail = CASE WHEN excluded.last_banned_at >= offender_history.last_banned_at THEN excluded.last_jail ELSE offender_history.last_jail END";
+
+priv const SQL_DELETE_ACTIVE_BAN: str = "DELETE FROM active_bans WHERE jail = ? AND target = ?";
+
+priv const SQL_SELECT_ACTIVE_BANS: str = "SELECT jail, target, is_subnet, banned_at, expires_at, offense_count, reason FROM active_bans WHERE expires_at > ? ORDER BY expires_at ASC";
+
+priv const SQL_SELECT_OFFENDER_HISTORY: str = "SELECT ip, offense_count FROM offender_history ORDER BY ip ASC";
+
+priv const SQL_INSERT_AUDIT: str = "INSERT INTO audit_log (ts, action, jail, target, duration_s, reason) VALUES (?, ?, ?, ?, ?, ?)";
+
+priv const SQL_PRUNE_ACTIVE_BANS: str = "DELETE FROM active_bans WHERE expires_at <= ?";
+
+priv const SQL_PRUNE_AUDIT_LOG: str = "DELETE FROM audit_log WHERE ts < ?";
+
+priv const SQL_PRUNE_OFFENDER_HISTORY: str = "DELETE FROM offender_history WHERE last_banned_at < ?";
+
+/// Persistent SQLite store for active bans, recidive offense history, and audit log.
+pub linear struct Store {
+    priv db: bsqlite.Database,
+}
+
+@inline
+priv fn u64_to_i64(v: u64) -> i64 {
+    if v > MAX_I64_AS_U64 { MAX_I64 } else { v.to_i64() }
+}
+
+@inline
+priv fn i64_to_u64(v: i64) -> u64 {
+    if v <= 0i64 { 0u64 } else { v.to_u64() }
+}
+
+@inline
+priv fn i64_to_u32(v: i64) -> u32 {
+    if v <= 0i64 { 0u32 } else if v > MAX_U32_AS_I64 { 4_294_967_295u32 } else { v.to_u32() }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn exec_sql(mut db: bsqlite.Database, sql: str) -> Result<bool, str> needs { std.sys.Fs } {
+    match (try db.exec(sql)) {
+        .Ok(_) => .Ok(true),
+        .Err(e) => .Err(bsqlite.error_text(e)),
+    }
+}
+
+priv fn rollback_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let _ = try db.exec("ROLLBACK")
+}
+
+priv fn init_schema(mut db: bsqlite.Database, is_memory: bool) -> Result<bool, str> needs { std.sys.Fs } {
+    if !is_memory {
+        match exec_sql(mut db, "PRAGMA journal_mode = WAL;") {
+            .Ok(_) => (),
+            .Err(e) => return .Err("failed to enable WAL mode: ${e}"),
+        }
+    }
+    match exec_sql(mut db, "PRAGMA synchronous = NORMAL;") {
+        .Ok(_) => (),
+        .Err(e) => return .Err("failed to set synchronous=NORMAL: ${e}"),
+    }
+    match exec_sql(mut db, SQL_CREATE_ACTIVE_BANS) {
+        .Ok(_) => (),
+        .Err(e) => return .Err("failed to create active_bans table: ${e}"),
+    }
+    match exec_sql(mut db, SQL_CREATE_OFFENDER_HISTORY) {
+        .Ok(_) => (),
+        .Err(e) => return .Err("failed to create offender_history table: ${e}"),
+    }
+    match exec_sql(mut db, SQL_CREATE_AUDIT_LOG) {
+        .Ok(_) => (),
+        .Err(e) => return .Err("failed to create audit_log table: ${e}"),
+    }
+    match exec_sql(mut db, SQL_CREATE_AUDIT_TS_INDEX) {
+        .Ok(_) => .Ok(true),
+        .Err(e) => .Err("failed to create idx_audit_ts index: ${e}"),
+    }
+}
+
+priv fn finish_open(move db: bsqlite.Database, is_memory: bool) -> Result<Store, str> needs { std.sys.Fs } {
+    let init_res = init_schema(mut db, is_memory)
+    match init_res {
+        .Ok(_) => .Ok(Store { db }),
+        .Err(msg) => {
+            bsqlite.Database.close(move db)
+            .Err(msg)
+        }
+    }
+}
+
+/// Open (or create) a file-backed clotwall SQLite database and ensure schema exists.
+pub fn Store.open(path: str) -> Result<Store, str> needs { std.sys.Fs } {
+    let opened = try bsqlite.Database.open_rw(path)
+    match move opened {
+        .Ok(db) => finish_open(move db, false),
+        .Err(e) => .Err("failed to open sqlite store '${path}': ${bsqlite.error_text(e)}"),
+    }
+}
+
+/// Open a private in-memory clotwall SQLite database and ensure schema exists.
+pub fn Store.open_memory() -> Result<Store, str> needs { std.sys.Fs } {
+    let opened = try bsqlite.Database.open_memory_rw()
+    match move opened {
+        .Ok(db) => finish_open(move db, true),
+        .Err(e) => .Err("failed to open in-memory sqlite store: ${bsqlite.error_text(e)}"),
+    }
+}
+
+/// Close the underlying SQLite connection, consuming `s`.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+/// Persist an active ban record. For host bans (`!rec.is_subnet`), also updates
+/// `offender_history` atomically while preserving the highest `offense_count`.
+pub fn Store.save_ban(mut s: Store, rec: cw_core.BanRecord) -> Result<bool, str> needs { std.sys.Fs } {
+    let target_text = cw_core.cidr_text(rec.target)
+    let is_subnet_i: i64 = if rec.is_subnet { 1i64 } else { 0i64 }
+    let banned_at_i: i64 = u64_to_i64(rec.banned_at_s)
+    let expires_at_i: i64 = u64_to_i64(rec.expires_at_s)
+    let offense_i: i64 = rec.offense_count.to_i64()
+
+    if !rec.is_subnet {
+        match exec_sql(mut s.db, "BEGIN") {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+
+    let ban_res = try s.db.exec_params(
+        SQL_UPSERT_ACTIVE_BAN,
+        [
+            bsqlite.OwnedVal.text(rec.jail),
+            bsqlite.OwnedVal.text(target_text),
+            bsqlite.OwnedVal.Int(is_subnet_i),
+            bsqlite.OwnedVal.Int(banned_at_i),
+            bsqlite.OwnedVal.Int(expires_at_i),
+            bsqlite.OwnedVal.Int(offense_i),
+            bsqlite.OwnedVal.text(rec.reason),
+        ],
+    )
+    match ban_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            if !rec.is_subnet { rollback_quiet(mut s.db) }
+            return .Err(bsqlite.error_text(e))
+        }
+    }
+
+    if !rec.is_subnet {
+        let hist_res = try s.db.exec_params(
+            SQL_UPSERT_OFFENDER_HISTORY,
+            [
+                bsqlite.OwnedVal.text(target_text),
+                bsqlite.OwnedVal.Int(offense_i),
+                bsqlite.OwnedVal.Int(banned_at_i),
+                bsqlite.OwnedVal.text(rec.jail),
+            ],
+        )
+        match hist_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                rollback_quiet(mut s.db)
+                return .Err(bsqlite.error_text(e))
+            }
+        }
+        match exec_sql(mut s.db, "COMMIT") {
+            .Ok(_) => (),
+            .Err(e) => {
+                rollback_quiet(mut s.db)
+                return .Err(e)
+            }
+        }
+    }
+
+    .Ok(true)
+}
+
+/// Remove an active ban identified by `(jail, target_text)`. Returns `true` if a row was deleted.
+pub fn Store.remove_ban(mut s: Store, jail: str, target_text: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let res = try s.db.exec_params(
+        SQL_DELETE_ACTIVE_BAN,
+        [
+            bsqlite.OwnedVal.text(jail),
+            bsqlite.OwnedVal.text(target_text),
+        ],
+    )
+    match res {
+        .Ok(changes) => .Ok(changes > 0i64),
+        .Err(e) => .Err(bsqlite.error_text(e)),
+    }
+}
+
+/// Load all active bans whose `expires_at` is strictly greater than `now_s`.
+pub fn Store.load_active_bans(mut s: Store, now_s: u64) -> Vec<cw_core.BanRecord> needs { std.sys.Fs } {
+    let out: Vec<cw_core.BanRecord> = Vec.new()
+    let res = try s.db.query_params(
+        SQL_SELECT_ACTIVE_BANS,
+        [bsqlite.OwnedVal.Int(u64_to_i64(now_s))],
+    )
+    match res {
+        .Err(_) => return out,
+        .Ok(rows) => {
+            for i in 0..rows.len() {
+                let .Some(jail) = cell_str(rows, i, 0u64) else { continue }
+                let .Some(target_s) = cell_str(rows, i, 1u64) else { continue }
+                let .Some(is_subnet_i) = cell_i64(rows, i, 2u64) else { continue }
+                let .Some(banned_at_i) = cell_i64(rows, i, 3u64) else { continue }
+                let .Some(expires_at_i) = cell_i64(rows, i, 4u64) else { continue }
+                let .Some(offense_i) = cell_i64(rows, i, 5u64) else { continue }
+                let .Some(reason) = cell_str(rows, i, 6u64) else { continue }
+                let .Some(target) = cw_core.parse_cidr(target_s) else { continue }
+                out.push(cw_core.BanRecord {
+                    jail,
+                    target,
+                    is_subnet: is_subnet_i != 0i64,
+                    banned_at_s: i64_to_u64(banned_at_i),
+                    expires_at_s: i64_to_u64(expires_at_i),
+                    offense_count: i64_to_u32(offense_i),
+                    reason,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Load all recorded `(ip, offense_count)` entries from `offender_history`.
+pub fn Store.load_offense_history(mut s: Store) -> Vec<(str, u32)> needs { std.sys.Fs } {
+    let out: Vec<(str, u32)> = Vec.new()
+    let res = try s.db.query(SQL_SELECT_OFFENDER_HISTORY)
+    match res {
+        .Err(_) => return out,
+        .Ok(rows) => {
+            for i in 0..rows.len() {
+                let .Some(ip) = cell_str(rows, i, 0u64) else { continue }
+                let .Some(count_i) = cell_i64(rows, i, 1u64) else { continue }
+                out.push((ip, i64_to_u32(count_i)))
+            }
+        }
+    }
+    out
+}
+
+/// Append a single audit event into `audit_log`.
+pub fn Store.record_audit(
+    mut s: Store,
+    ts: u64,
+    action: str,
+    jail: str,
+    target: str,
+    duration_s: u64,
+    reason: str,
+) needs { std.sys.Fs } {
+    let _ = try s.db.exec_params(
+        SQL_INSERT_AUDIT,
+        [
+            bsqlite.OwnedVal.Int(u64_to_i64(ts)),
+            bsqlite.OwnedVal.text(action),
+            bsqlite.OwnedVal.text(jail),
+            bsqlite.OwnedVal.text(target),
+            bsqlite.OwnedVal.Int(u64_to_i64(duration_s)),
+            bsqlite.OwnedVal.text(reason),
+        ],
+    )
+}
+
+/// Delete expired `active_bans` (`expires_at <= now_s`), `audit_log` entries
+/// older than 30 days (`ts < now_s - 2_592_000`), and stale `offender_history`
+/// rows (`last_banned_at < now_s - 2_592_000`). Returns total deleted rows.
+pub fn Store.prune_expired(mut s: Store, now_s: u64) -> u64 needs { std.sys.Fs } {
+    let bans_deleted: u64 = match (try s.db.exec_params(
+        SQL_PRUNE_ACTIVE_BANS,
+        [bsqlite.OwnedVal.Int(u64_to_i64(now_s))],
+    )) {
+        .Ok(n) => i64_to_u64(n),
+        .Err(_) => 0u64,
+    }
+    let audit_deleted: u64 = if now_s > AUDIT_RETENTION_S {
+        let cutoff = now_s - AUDIT_RETENTION_S
+        match (try s.db.exec_params(
+            SQL_PRUNE_AUDIT_LOG,
+            [bsqlite.OwnedVal.Int(u64_to_i64(cutoff))],
+        )) {
+            .Ok(n) => i64_to_u64(n),
+            .Err(_) => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let history_deleted: u64 = if now_s > AUDIT_RETENTION_S {
+        let cutoff = now_s - AUDIT_RETENTION_S
+        match (try s.db.exec_params(
+            SQL_PRUNE_OFFENDER_HISTORY,
+            [bsqlite.OwnedVal.Int(u64_to_i64(cutoff))],
+        )) {
+            .Ok(n) => i64_to_u64(n),
+            .Err(_) => 0u64,
+        }
+    } else {
+        0u64
+    }
+    bans_deleted + audit_deleted + history_deleted
+}
+
+// --- Unit tests -------------------------------------------------------------
+
+priv fn test_v4_cidr(addr: u32, prefix: u8) -> cw_core.Cidr {
+    cw_core.Cidr {
+        addr: std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr }),
+        prefix,
+    }
+}
+
+priv fn test_ban(
+    jail: str,
+    target: cw_core.Cidr,
+    is_subnet: bool,
+    banned_at_s: u64,
+    expires_at_s: u64,
+    offense_count: u32,
+    reason: str,
+) -> cw_core.BanRecord {
+    cw_core.BanRecord {
+        jail: jail.clone(),
+        target,
+        is_subnet,
+        banned_at_s,
+        expires_at_s,
+        offense_count,
+        reason: reason.clone(),
+    }
+}
+
+priv fn test_audit_count(mut s: Store) -> i64 needs { std.sys.Fs } {
+    let res = try s.db.query("SELECT COUNT(*) FROM audit_log")
+    match res {
+        .Ok(rows) => cell_i64(rows, 0u64, 0u64) ?? -1i64,
+        .Err(_) => -1i64,
+    }
+}
+
+test "store_save_and_load_active_bans_filters_expired" {
+    provide { std.sys.MemFs } {
+        let .Ok(s) = Store.open_memory() else {
+            assert false
+            return
+        }
+        defer Store.close(move s)
+
+        let ip_active = test_v4_cidr(0xc000_020au32, 32u8)
+        let ip_expired = test_v4_cidr(0xc000_020bu32, 32u8)
+        let subnet = test_v4_cidr(0xc633_6400u32, 24u8)
+
+        assert s.save_ban(test_ban("sshd", ip_active, false, 1000u64, 2000u64, 1u32, "bruteforce")) is .Ok(true)
+        assert s.save_ban(test_ban("sshd", ip_expired, false, 1000u64, 1500u64, 1u32, "expired")) is .Ok(true)
+        assert s.save_ban(test_ban("nginx", subnet, true, 1200u64, 5000u64, 3u32, "subnet-scan")) is .Ok(true)
+
+        let active = s.load_active_bans(1500u64)
+        assert active.len() == 2u64
+        assert active[0].jail == "sshd"
+        assert active[0].target == ip_active
+        assert !active[0].is_subnet
+        assert active[0].banned_at_s == 1000u64
+        assert active[0].expires_at_s == 2000u64
+        assert active[0].offense_count == 1u32
+        assert active[0].reason == "bruteforce"
+
+        assert active[1].jail == "nginx"
+        assert active[1].target == subnet
+        assert active[1].is_subnet
+        assert active[1].expires_at_s == 5000u64
+
+        let later = s.load_active_bans(5000u64)
+        assert later.len() == 0u64
+    }
+}
+
+test "store_upsert_preserves_max_offense_history_and_skips_subnets" {
+    provide { std.sys.MemFs } {
+        let .Ok(s) = Store.open_memory() else {
+            assert false
+            return
+        }
+        defer Store.close(move s)
+
+        let ip = test_v4_cidr(0xcb00_7105u32, 32u8)
+        let ip_text = cw_core.cidr_text(ip)
+        let subnet = test_v4_cidr(0xcb00_7100u32, 24u8)
+
+        assert s.save_ban(test_ban("sshd", ip, false, 100u64, 200u64, 2u32, "first")) is .Ok(true)
+        assert s.save_ban(test_ban("sshd", ip, false, 300u64, 900u64, 5u32, "repeat")) is .Ok(true)
+        // Lower offense count must NOT reduce offender_history.offense_count.
+        assert s.save_ban(test_ban("sshd", ip, false, 400u64, 1200u64, 1u32, "lower")) is .Ok(true)
+        // Subnet bans must NOT be inserted into offender_history.
+        assert s.save_ban(test_ban("sshd", subnet, true, 400u64, 1200u64, 9u32, "subnet")) is .Ok(true)
+
+        let active = s.load_active_bans(500u64)
+        assert active.len() == 2u64
+        // Active ban row itself was upserted to the latest values.
+        let found_host = false
+        for rec in active {
+            if !rec.is_subnet {
+                found_host = true
+                assert rec.expires_at_s == 1200u64
+                assert rec.reason == "lower"
+            }
+        }
+        assert found_host
+
+        let hist = s.load_offense_history()
+        assert hist.len() == 1u64
+        let (hip, hcount) = hist[0]
+        assert hip == ip_text
+        assert hcount == 5u32
+    }
+}
+
+test "store_remove_ban_deletes_matching_entry_only" {
+    provide { std.sys.MemFs } {
+        let .Ok(s) = Store.open_memory() else {
+            assert false
+            return
+        }
+        defer Store.close(move s)
+
+        let ip = test_v4_cidr(0xc000_022au32, 32u8)
+        let ip_text = cw_core.cidr_text(ip)
+        assert s.save_ban(test_ban("sshd", ip, false, 10u64, 100u64, 1u32, "ssh")) is .Ok(true)
+        assert s.save_ban(test_ban("nginx", ip, false, 10u64, 100u64, 1u32, "http")) is .Ok(true)
+
+        assert s.remove_ban("sshd", ip_text) is .Ok(true)
+        assert s.remove_ban("sshd", ip_text) is .Ok(false)
+
+        let remaining = s.load_active_bans(50u64)
+        assert remaining.len() == 1u64
+        assert remaining[0].jail == "nginx"
+    }
+}
+
+test "store_record_audit_and_prune_expired" {
+    provide { std.sys.MemFs } {
+        let .Ok(s) = Store.open_memory() else {
+            assert false
+            return
+        }
+        defer Store.close(move s)
+
+        let now = 5_000_000u64
+        let old_ts = now - AUDIT_RETENTION_S - 1u64
+        let edge_ts = now - AUDIT_RETENTION_S
+
+        let expired_ip = test_v4_cidr(0xc000_0201u32, 32u8)
+        let boundary_ip = test_v4_cidr(0xc000_0202u32, 32u8)
+        let live_ip = test_v4_cidr(0xc000_0203u32, 32u8)
+
+        assert s.save_ban(test_ban("sshd", expired_ip, false, old_ts, now - 10u64, 1u32, "old")) is .Ok(true)
+        assert s.save_ban(test_ban("sshd", boundary_ip, false, edge_ts, now, 1u32, "boundary")) is .Ok(true)
+        assert s.save_ban(test_ban("sshd", live_ip, false, now, now + 100u64, 1u32, "live")) is .Ok(true)
+
+        s.record_audit(old_ts, "ban", "sshd", "192.0.2.1/32", 3600u64, "too-old")
+        s.record_audit(edge_ts, "ban", "sshd", "192.0.2.2/32", 3600u64, "kept-edge")
+        s.record_audit(now, "unban", "sshd", "192.0.2.3/32", 0u64, "manual")
+        assert test_audit_count(mut s) == 3i64
+
+        // Prunes 2 expired bans (<= now) + 1 audit row (< now - 30d) + 1 offender_history row (< now - 30d) = 4 rows.
+        let pruned = s.prune_expired(now)
+        assert pruned == 4u64
+        assert test_audit_count(mut s) == 2i64
+
+        let remaining = s.load_active_bans(0u64)
+        assert remaining.len() == 1u64
+        assert remaining[0].target == live_ip
+
+        let hist = s.load_offense_history()
+        assert hist.len() == 2u64
+        let (h0_ip, _) = hist[0]
+        let (h1_ip, _) = hist[1]
+        assert h0_ip == cw_core.cidr_text(boundary_ip)
+        assert h1_ip == cw_core.cidr_text(live_ip)
+    }
+}
+
+test "store_prune_expired_handles_small_timestamp_without_underflow" {
+    provide { std.sys.MemFs } {
+        let .Ok(s) = Store.open_memory() else {
+            assert false
+            return
+        }
+        defer Store.close(move s)
+
+        let ip = test_v4_cidr(0xc000_0209u32, 32u8)
+        assert s.save_ban(test_ban("sshd", ip, false, 1u64, 50u64, 1u32, "short")) is .Ok(true)
+        s.record_audit(10u64, "ban", "sshd", "192.0.2.9/32", 40u64, "early")
+
+        let pruned = s.prune_expired(100u64)
+        assert pruned == 1u64
+        assert test_audit_count(mut s) == 1i64
+        assert s.load_offense_history().len() == 1u64
+    }
+}

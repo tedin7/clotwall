@@ -1,0 +1,670 @@
+namespace clotwall;
+
+priv const DEFAULT_CONFIG_PATH: str = "/etc/clotwall/config.toml";
+priv const DEFAULT_F2B_JAIL_LOCAL: str = "/etc/fail2ban/jail.local";
+priv const DEFAULT_F2B_JAIL_D: str = "/etc/fail2ban/jail.d";
+priv const DEFAULT_ADDR: str = "127.0.0.1:9191";
+priv const DEFAULT_SHADOW_ADDR: str = "127.0.0.1:9192";
+
+priv struct CliOpts {
+    config_path: str,
+    f2b_jail_local: str,
+    f2b_jail_d: str,
+    no_f2b_compat: bool,
+    addr_override: str,
+    db_override: str,
+    firewall_override: str,
+    json_output: bool,
+    daemon_flag: bool,
+    subcmd: str,
+    positionals: Vec<str>,
+    parse_error: str,
+}
+
+priv fn default_opts() -> CliOpts {
+    CliOpts {
+        config_path: DEFAULT_CONFIG_PATH,
+        f2b_jail_local: DEFAULT_F2B_JAIL_LOCAL,
+        f2b_jail_d: DEFAULT_F2B_JAIL_D,
+        no_f2b_compat: false,
+        addr_override: "",
+        db_override: "",
+        firewall_override: "",
+        json_output: false,
+        daemon_flag: false,
+        subcmd: "",
+        positionals: Vec.new(),
+        parse_error: "",
+    }
+}
+
+priv fn out_str(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    out_str(s)
+    out_str("\n")
+}
+
+priv fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn slice_owned(s: str, lo: u64, hi: u64) -> str {
+    if lo >= hi || lo >= s.len {
+        return ""
+    }
+    let end: u64 = if hi > s.len { s.len } else { hi }
+    let raw: [u8] = s
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - lo)
+    buf.push_bytes(raw[lo..end])
+    match (try buf.to_str()) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+priv fn join_str(items: Vec<str>, sep: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            buf.push_str(sep)
+        }
+        buf.push_str(items[i])
+    }
+    match (try buf.to_str()) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+priv fn url_encode_query(s: str) -> str {
+    let out: str = std.text.replace(s, "%", "%25")
+    out = std.text.replace(out, "/", "%2F")
+    out = std.text.replace(out, ":", "%3A")
+    out = std.text.replace(out, " ", "%20")
+    out = std.text.replace(out, "&", "%26")
+    out = std.text.replace(out, "=", "%3D")
+    out = std.text.replace(out, "?", "%3F")
+    out = std.text.replace(out, "#", "%23")
+    out = std.text.replace(out, "+", "%2B")
+    out
+}
+
+priv fn parse_firewall_kind(raw: str) -> Option<cw_core.FirewallKind> {
+    if raw == "nftables" {
+        Option.Some(cw_core.FirewallKind.Nftables)
+    } else if raw == "iptables" {
+        Option.Some(cw_core.FirewallKind.Iptables)
+    } else if raw == "dryrun" || raw == "dry-run" {
+        Option.Some(cw_core.FirewallKind.DryRun)
+    } else {
+        Option.None
+    }
+}
+
+priv fn source_kind_str(kind: cw_core.SourceKind) -> str {
+    match kind {
+        cw_core.SourceKind.Journald => "journald",
+        cw_core.SourceKind.File => "file",
+    }
+}
+
+priv fn is_valid_u64(s: str) -> bool {
+    if s.len == 0u64 {
+        return false
+    }
+    try {
+        let _ = std.text.parse_u64(s)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
+    }
+}
+
+priv fn split_flag_eq(arg: str) -> Option<(str, str)> {
+    match std.text.find_sub_in(arg, 0u64, arg.len, "=") {
+        .Some(pos) => Option.Some((slice_owned(arg, 0u64, pos), slice_owned(arg, pos + 1u64, arg.len))),
+        .None => Option.None,
+    }
+}
+
+priv fn require_flag_value(args: [str], idx: u64, flag: str) -> Option<str> {
+    if idx + 1u64 < args.len() {
+        Option.Some(args[idx + 1u64].clone())
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_args(args: [str]) -> CliOpts {
+    let opts: CliOpts = default_opts()
+    let end_flags: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if end_flags {
+            if opts.subcmd.len == 0u64 {
+                opts.subcmd = arg.clone()
+            } else {
+                opts.positionals.push(arg.clone())
+            }
+            i = i + 1u64
+            continue
+        }
+        if arg == "--" {
+            end_flags = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            if opts.subcmd.len == 0u64 {
+                opts.subcmd = "help"
+            }
+            i = i + 1u64
+            continue
+        }
+        if arg == "-V" || arg == "--version" {
+            if opts.subcmd.len == 0u64 {
+                opts.subcmd = "version"
+            }
+            i = i + 1u64
+            continue
+        }
+        if arg == "--daemon" {
+            opts.daemon_flag = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--no-fail2ban-compat" {
+            opts.no_f2b_compat = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--json" {
+            opts.json_output = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--config" {
+            match require_flag_value(args, i, "--config") {
+                .Some(v) => { opts.config_path = v; i = i + 2u64 },
+                .None => { opts.parse_error = "missing value for --config"; return opts },
+            }
+            continue
+        }
+        if arg == "--fail2ban-jail-local" {
+            match require_flag_value(args, i, "--fail2ban-jail-local") {
+                .Some(v) => { opts.f2b_jail_local = v; i = i + 2u64 },
+                .None => { opts.parse_error = "missing value for --fail2ban-jail-local"; return opts },
+            }
+            continue
+        }
+        if arg == "--fail2ban-jail-d" {
+            match require_flag_value(args, i, "--fail2ban-jail-d") {
+                .Some(v) => { opts.f2b_jail_d = v; i = i + 2u64 },
+                .None => { opts.parse_error = "missing value for --fail2ban-jail-d"; return opts },
+            }
+            continue
+        }
+        if arg == "--addr" {
+            match require_flag_value(args, i, "--addr") {
+                .Some(v) => { opts.addr_override = v; i = i + 2u64 },
+                .None => { opts.parse_error = "missing value for --addr"; return opts },
+            }
+            continue
+        }
+        if arg == "--db" {
+            match require_flag_value(args, i, "--db") {
+                .Some(v) => { opts.db_override = v; i = i + 2u64 },
+                .None => { opts.parse_error = "missing value for --db"; return opts },
+            }
+            continue
+        }
+        if arg == "--firewall" {
+            match require_flag_value(args, i, "--firewall") {
+                .Some(v) => { opts.firewall_override = v; i = i + 2u64 },
+                .None => { opts.parse_error = "missing value for --firewall"; return opts },
+            }
+            continue
+        }
+        if std.text.starts_with(arg, "--") {
+            match split_flag_eq(arg) {
+                .Some((key, val)) => {
+                    if key == "--config" {
+                        opts.config_path = val
+                    } else if key == "--fail2ban-jail-local" {
+                        opts.f2b_jail_local = val
+                    } else if key == "--fail2ban-jail-d" {
+                        opts.f2b_jail_d = val
+                    } else if key == "--addr" {
+                        opts.addr_override = val
+                    } else if key == "--db" {
+                        opts.db_override = val
+                    } else if key == "--firewall" {
+                        opts.firewall_override = val
+                    } else {
+                        opts.parse_error = "unknown flag: ${key}"
+                        return opts
+                    }
+                    i = i + 1u64
+                    continue
+                },
+                .None => {
+                    opts.parse_error = "unknown flag: ${arg}"
+                    return opts
+                },
+            }
+        }
+        if std.text.starts_with(arg, "-") && arg.len > 1u64 {
+            opts.parse_error = "unknown flag: ${arg}"
+            return opts
+        }
+        if opts.subcmd.len == 0u64 {
+            opts.subcmd = arg.clone()
+        } else {
+            opts.positionals.push(arg.clone())
+        }
+        i = i + 1u64
+    }
+    if opts.subcmd.len == 0u64 && opts.daemon_flag {
+        opts.subcmd = "daemon"
+    }
+    opts
+}
+
+priv fn help_text() -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("${cw_core.APP_NAME} ${cw_core.VERSION} - linear-time intrusion-prevention daemon\n\n")
+    buf.push_str("USAGE:\n")
+    buf.push_str("  clotwall [OPTIONS] <COMMAND> [ARGS...]\n\n")
+    buf.push_str("COMMANDS:\n")
+    buf.push_str("  daemon                          Run enforcement daemon (also via --daemon)\n")
+    buf.push_str("                                  Note: under systemd, configure ignoreip or Tailscale\n")
+    buf.push_str("  shadow                          Run read-only shadow/parity mode (DryRun, default 127.0.0.1:9192)\n")
+    buf.push_str("  status [--json]                 Query live daemon status (GET /status)\n")
+    buf.push_str("  metrics                         Print Prometheus metrics (GET /metrics)\n")
+    buf.push_str("  ban <jail> <target> [duration]  Ban an IP or CIDR via live daemon API\n")
+    buf.push_str("  unban <jail> <target>           Unban an IP or CIDR via live daemon API\n")
+    buf.push_str("  test-filter <jail> <log-file>   Offline replay of a jail filter against a log file\n")
+    buf.push_str("  check-config                    Load and validate merged TOML + fail2ban INI config\n")
+    buf.push_str("  bench-redos                     Run linear-time ReDoS and anti-IP-injection self-benchmark\n")
+    buf.push_str("  bench-corpus <log-file>         Stream-benchmark sshd filter + sliding window (JSON output)\n")
+    buf.push_str("  version                         Print version and exit\n")
+    buf.push_str("  help                            Show this help text\n\n")
+    buf.push_str("GLOBAL OPTIONS:\n")
+    buf.push_str("  --config <path>                 Path to clotwall TOML config (default: /etc/clotwall/config.toml)\n")
+    buf.push_str("  --fail2ban-jail-local <path>    Path to fail2ban jail.local (default: /etc/fail2ban/jail.local)\n")
+    buf.push_str("  --fail2ban-jail-d <dir>         Path to fail2ban jail.d directory (default: /etc/fail2ban/jail.d)\n")
+    buf.push_str("  --no-fail2ban-compat            Disable reading /etc/fail2ban/* compatibility files\n")
+    buf.push_str("  --addr <host:port>              Override HTTP metrics/API address (default: 127.0.0.1:9191)\n")
+    buf.push_str("  --db <path>                     Override SQLite state database path\n")
+    buf.push_str("  --firewall <backend>            Override backend: nftables, iptables, or dryrun\n")
+    buf.push_str("  --json                          Output raw JSON (for status)\n")
+    buf.push_str("  -V, --version                   Print version and exit\n")
+    buf.push_str("  -h, --help                      Show this help text\n")
+    match (try buf.to_str()) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+priv fn load_and_override_config(opts: CliOpts, shadow_mode: bool) -> Result<cw_core.GlobalConfig, str> needs { std.sys.Fs } {
+    let jail_local: str = if opts.no_f2b_compat { "" } else { opts.f2b_jail_local }
+    let jail_d: str = if opts.no_f2b_compat { "" } else { opts.f2b_jail_d }
+    let cfg: cw_core.GlobalConfig = match cw_runtime.load_config_from_paths(opts.config_path, jail_local, jail_d) {
+        .Ok(c) => c,
+        .Err(e) => return Result.Err(e),
+    }
+    if opts.db_override.len > 0u64 {
+        cfg.db_path = opts.db_override.clone()
+    }
+    if opts.addr_override.len > 0u64 {
+        cfg.metrics_addr = opts.addr_override.clone()
+    }
+    if opts.firewall_override.len > 0u64 {
+        match parse_firewall_kind(opts.firewall_override) {
+            .Some(kind) => cfg.firewall = kind,
+            .None => return Result.Err("invalid --firewall value '${opts.firewall_override}' (expected nftables, iptables, or dryrun)"),
+        }
+    }
+    if shadow_mode {
+        cfg.shadow_mode = true
+        cfg.firewall = cw_core.FirewallKind.DryRun
+        if opts.addr_override.len == 0u64 {
+            cfg.metrics_addr = DEFAULT_SHADOW_ADDR
+        }
+    }
+    Result.Ok(cfg)
+}
+
+priv fn resolve_api_addr(opts: CliOpts) -> str needs { std.sys.Fs } {
+    if opts.addr_override.len > 0u64 {
+        return opts.addr_override.clone()
+    }
+    let jail_local: str = if opts.no_f2b_compat { "" } else { opts.f2b_jail_local }
+    let jail_d: str = if opts.no_f2b_compat { "" } else { opts.f2b_jail_d }
+    match cw_runtime.load_config_from_paths(opts.config_path, jail_local, jail_d) {
+        .Ok(cfg) => if cfg.metrics_addr.len > 0u64 { cfg.metrics_addr } else { DEFAULT_ADDR },
+        .Err(_) => DEFAULT_ADDR,
+    }
+}
+
+priv fn print_validation_errors(errs: Vec<str>) needs { std.sys.Stdio } {
+    for e in errs {
+        err_line("config error: ${e}")
+    }
+}
+
+priv fn json_extract_raw(json: str, key: str) -> Option<str> {
+    let needle: str = "\"${key}\":"
+    let start: u64 = match std.text.find_sub_in(json, 0u64, json.len, needle) {
+        .Some(pos) => pos + needle.len,
+        .None => return Option.None,
+    }
+    let raw: [u8] = json
+    let i: u64 = start
+    while i < json.len && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+        i = i + 1u64
+    }
+    if i >= json.len {
+        return Option.None
+    }
+    if raw[i] == '"' {
+        let lo: u64 = i + 1u64
+        let j: u64 = lo
+        while j < json.len {
+            if raw[j] == '\\' && j + 1u64 < json.len {
+                j = j + 2u64
+                continue
+            }
+            if raw[j] == '"' {
+                return Option.Some(slice_owned(json, lo, j))
+            }
+            j = j + 1u64
+        }
+        return Option.None
+    }
+    let lo: u64 = i
+    let j: u64 = lo
+    while j < json.len && raw[j] != ',' && raw[j] != '}' && raw[j] != ']' && raw[j] != ' ' && raw[j] != '\n' && raw[j] != '\r' {
+        j = j + 1u64
+    }
+    if j > lo {
+        Option.Some(slice_owned(json, lo, j))
+    } else {
+        Option.None
+    }
+}
+
+priv fn print_status_summary(body: str) needs { std.sys.Stdio } {
+    let matched: u32 = 0u32
+    out_line("${cw_core.APP_NAME} status")
+    match json_extract_raw(body, "firewall") {
+        .Some(v) => { out_line("  firewall:        ${v}"); matched = matched + 1u32 },
+        .None => (),
+    }
+    match json_extract_raw(body, "shadow_mode") {
+        .Some(v) => { out_line("  shadow_mode:     ${v}"); matched = matched + 1u32 },
+        .None => (),
+    }
+    match json_extract_raw(body, "uptime_s") {
+        .Some(v) => { out_line("  uptime_s:        ${v}"); matched = matched + 1u32 },
+        .None => (),
+    }
+    match json_extract_raw(body, "lines_processed") {
+        .Some(v) => { out_line("  lines_processed: ${v}"); matched = matched + 1u32 },
+        .None => (),
+    }
+    match json_extract_raw(body, "active_bans_count") {
+        .Some(v) => { out_line("  active_bans:     ${v}"); matched = matched + 1u32 },
+        .None => {
+            match json_extract_raw(body, "active_bans") {
+                .Some(v) => { out_line("  active_bans:     ${v}"); matched = matched + 1u32 },
+                .None => (),
+            }
+        },
+    }
+    match json_extract_raw(body, "jails_count") {
+        .Some(v) => { out_line("  jails:           ${v}"); matched = matched + 1u32 },
+        .None => (),
+    }
+    if matched == 0u32 {
+        out_str(body)
+        if !std.text.ends_with(body, "\n") {
+            out_str("\n")
+        }
+    }
+}
+
+// Note: under systemd, SSH_CONNECTION/SSH_CLIENT are absent; configure ignoreip or Tailscale.
+priv fn cmd_daemon(opts: CliOpts, shadow_mode: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+    let cfg: cw_core.GlobalConfig = match load_and_override_config(opts, shadow_mode) {
+        .Ok(c) => c,
+        .Err(e) => {
+            err_line("clotwall: failed to load config: ${e}")
+            return 1u8
+        },
+    }
+    let errs: Vec<str> = cw_core.validate_config(cfg)
+    if errs.len() > 0u64 {
+        print_validation_errors(errs)
+        return 1u8
+    }
+    cw_runtime.run_daemon(cfg)
+}
+
+priv fn cmd_status(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let addr: str = resolve_api_addr(opts)
+    match cw_runtime.http_local_request(addr, "GET", "/status") {
+        .Ok(body) => {
+            if opts.json_output {
+                out_str(body)
+                if !std.text.ends_with(body, "\n") {
+                    out_str("\n")
+                }
+            } else {
+                print_status_summary(body)
+            }
+            0u8
+        },
+        .Err(e) => {
+            err_line("clotwall status (${addr}): ${e}")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_metrics(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let addr: str = resolve_api_addr(opts)
+    match cw_runtime.http_local_request(addr, "GET", "/metrics") {
+        .Ok(body) => {
+            out_str(body)
+            if !std.text.ends_with(body, "\n") {
+                out_str("\n")
+            }
+            0u8
+        },
+        .Err(e) => {
+            err_line("clotwall metrics (${addr}): ${e}")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_ban(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    if opts.positionals.len() < 2u64 || opts.positionals.len() > 3u64 {
+        err_line("usage: clotwall ban <jail> <ip-or-cidr> [duration_s]")
+        return 2u8
+    }
+    let jail: str = url_encode_query(opts.positionals[0u64])
+    let target: str = url_encode_query(opts.positionals[1u64])
+    let path: str = "/api/ban?jail=${jail}&target=${target}"
+    if opts.positionals.len() == 3u64 {
+        let dur: str = opts.positionals[2u64]
+        if !is_valid_u64(dur) {
+            err_line("clotwall ban: invalid duration_s '${dur}' (expected unsigned integer seconds)")
+            return 2u8
+        }
+        path = "${path}&duration=${dur}"
+    }
+    let addr: str = resolve_api_addr(opts)
+    match cw_runtime.http_local_request(addr, "POST", path) {
+        .Ok(body) => {
+            out_str(body)
+            if !std.text.ends_with(body, "\n") {
+                out_str("\n")
+            }
+            0u8
+        },
+        .Err(e) => {
+            err_line("clotwall ban (${addr}): ${e}")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_unban(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    if opts.positionals.len() != 2u64 {
+        err_line("usage: clotwall unban <jail> <ip-or-cidr>")
+        return 2u8
+    }
+    let jail: str = url_encode_query(opts.positionals[0u64])
+    let target: str = url_encode_query(opts.positionals[1u64])
+    let path: str = "/api/unban?jail=${jail}&target=${target}"
+    let addr: str = resolve_api_addr(opts)
+    match cw_runtime.http_local_request(addr, "POST", path) {
+        .Ok(body) => {
+            out_str(body)
+            if !std.text.ends_with(body, "\n") {
+                out_str("\n")
+            }
+            0u8
+        },
+        .Err(e) => {
+            err_line("clotwall unban (${addr}): ${e}")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_test_filter(opts: CliOpts) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if opts.positionals.len() != 2u64 {
+        err_line("usage: clotwall test-filter <jail> <log-file>")
+        return 2u8
+    }
+    let cfg: cw_core.GlobalConfig = match load_and_override_config(opts, false) {
+        .Ok(c) => c,
+        .Err(e) => {
+            err_line("clotwall test-filter: failed to load config: ${e}")
+            return 1u8
+        },
+    }
+    cw_runtime.run_test_filter(cfg, opts.positionals[0u64], opts.positionals[1u64])
+}
+
+priv fn cmd_check_config(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg: cw_core.GlobalConfig = match load_and_override_config(opts, false) {
+        .Ok(c) => c,
+        .Err(e) => {
+            err_line("clotwall check-config: ${e}")
+            return 1u8
+        },
+    }
+    let errs: Vec<str> = cw_core.validate_config(cfg)
+    let active_jails: u64 = 0u64
+    for j in cfg.jails {
+        if j.enabled {
+            active_jails = active_jails + 1u64
+        }
+    }
+    out_line("config: ${opts.config_path}")
+    out_line("  firewall:         ${cw_core.firewall_kind_str(cfg.firewall)}")
+    out_line("  nft_table:        ${cfg.nft_table}")
+    out_line("  db_path:          ${cfg.db_path}")
+    out_line("  metrics_addr:     ${cfg.metrics_addr} (enabled=${cfg.metrics_enabled})")
+    out_line("  shadow_mode:      ${cfg.shadow_mode}")
+    out_line("  protect_tailscale:${cfg.protect_tailscale}")
+    out_line("  protect_ssh:      ${cfg.protect_ssh_client}")
+    out_line("  multi_jail_esc:   ${cfg.multi_jail_escalation}")
+    out_line("  global ignoreip:  ${cfg.ignore_cidrs.len()}")
+    out_line("  jails:            ${active_jails} active / ${cfg.jails.len()} total")
+    for j in cfg.jails {
+        let state: str = if j.enabled { "enabled" } else { "disabled" }
+        let ports: str = if j.ports.len() == 0u64 { "all" } else { join_str(j.ports, ",") }
+        out_line("    - ${j.name} [${state}] filter=${j.filter} source=${source_kind_str(j.source)} ports=${ports}/${j.protocol} maxretry=${j.maxretry} findtime=${j.findtime_s}s bantime=${j.bantime_s}s ignoreip=${j.ignore_cidrs.len()}")
+    }
+    if errs.len() > 0u64 {
+        print_validation_errors(errs)
+        return 1u8
+    }
+    out_line("OK: configuration is valid")
+    0u8
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+    let opts: CliOpts = parse_args(args)
+    if opts.parse_error.len > 0u64 {
+        err_line("clotwall: ${opts.parse_error}")
+        err_line("run 'clotwall help' for usage")
+        return 2u8
+    }
+    if opts.subcmd.len == 0u64 {
+        err_line(help_text())
+        return 2u8
+    }
+    if opts.subcmd == "daemon" {
+        cmd_daemon(opts, false)
+    } else if opts.subcmd == "shadow" {
+        cmd_daemon(opts, true)
+    } else if opts.subcmd == "status" {
+        cmd_status(opts)
+    } else if opts.subcmd == "metrics" {
+        cmd_metrics(opts)
+    } else if opts.subcmd == "ban" {
+        cmd_ban(opts)
+    } else if opts.subcmd == "unban" {
+        cmd_unban(opts)
+    } else if opts.subcmd == "test-filter" {
+        cmd_test_filter(opts)
+    } else if opts.subcmd == "check-config" {
+        cmd_check_config(opts)
+    } else if opts.subcmd == "bench-redos" {
+        cw_runtime.run_bench_redos()
+    } else if opts.subcmd == "bench-corpus" {
+        if opts.positionals.len() < 1u64 {
+            err_line("clotwall bench-corpus: usage: clotwall bench-corpus <log-file>")
+            return 2u8
+        }
+        cw_runtime.run_bench_corpus(opts.positionals[0u64], 5u32, 600u64)
+    } else if opts.subcmd == "version" {
+        out_line("${cw_core.APP_NAME} ${cw_core.VERSION}")
+        0u8
+    } else if opts.subcmd == "help" {
+        out_str(help_text())
+        0u8
+    } else {
+        err_line("clotwall: unknown command '${opts.subcmd}'")
+        err_line("run 'clotwall help' for usage")
+        2u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.SystemStdio,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<str> = std.os.args()
+        run_cli(args.view_of())
+    }
+}

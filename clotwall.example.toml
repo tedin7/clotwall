@@ -1,0 +1,95 @@
+# Example configuration for clotwall (intrusion-prevention daemon).
+# All example addresses below use RFC 5737 documentation ranges and loopback only.
+# Copy to /etc/clotwall/config.toml and verify with:
+#   clotwall check-config --config /etc/clotwall/config.toml
+#
+# IMPORTANT (systemd deployments):
+# Always configure `ignoreip` below with your admin/office/bastion CIDRs, OR keep
+# `protect_tailscale = true` and administer the host over Tailscale, to prevent
+# accidental lockout when running under systemd without an interactive SSH client env.
+
+[global]
+# SQLite state database for active bans, offense history, and restart persistence.
+db_path = "/var/lib/clotwall/clotwall.db"
+
+# Firewall backend: "nftables" (recommended), "iptables", or "dryrun".
+firewall = "nftables"
+
+# nftables table name managed exclusively by clotwall (avoid reserved names like "filter" or "f2b-table").
+nft_table = "clotwall"
+
+# Use TCP reject / ICMP unreachable instead of silent drop when true.
+nft_reject = false
+
+# Local HTTP endpoint serving /status, /metrics (Prometheus), and /api/{ban,unban}.
+# Keep bound to loopback unless protected by a firewall or reverse proxy.
+metrics_addr = "127.0.0.1:9191"
+metrics_enabled = true
+
+# Optional HTTP webhook URL for ban / subnet-escalation alerts (empty disables).
+webhook_url = ""
+webhook_min_interval = 60
+
+# Zero-lockout guardrails.
+protect_tailscale = true
+protect_ssh_client = true
+
+# Escalate repeat offenders detected across multiple independent jails.
+multi_jail_escalation = true
+
+# Upper bound on in-memory tracked offender IP entries to cap RAM usage.
+max_tracked_ips = 65536
+
+# Read-only parity mode: parse logs and emit decisions without mutating firewall rules.
+shadow_mode = false
+
+# Global allowlist (CIDR prefixes or single IPs).
+# Also accepts `ignore_cidrs` as an alias.
+ignoreip = [
+  "127.0.0.1/32",
+  "::1/128",
+  "192.0.2.0/24",
+  "203.0.113.0/24",
+]
+
+# --- Jails ---
+
+[jails.sshd]
+enabled = true
+filter = "sshd"
+source = "journald"
+journal_units = ["ssh.service", "sshd.service"]
+journal_comms = ["sshd", "sshd-session"]
+ports = ["22"]
+protocol = "tcp"
+maxretry = 5
+findtime = 600
+bantime = 3600
+bantime_increment = true
+bantime_factor = 2
+bantime_maxtime = 604800
+subnet_escalation = true
+subnet_threshold = 3
+subnet_window = 3600
+subnet_bantime = 7200
+ignoreip = ["192.0.2.10/32"]
+
+[jails.nginx-http-auth]
+enabled = true
+filter = "nginx-http-auth"
+source = "file"
+logpath = "/var/log/nginx/error.log"
+ports = ["80", "443"]
+protocol = "tcp"
+maxretry = 5
+findtime = 600
+bantime = 3600
+bantime_increment = true
+bantime_factor = 2
+bantime_maxtime = 604800
+subnet_escalation = true
+subnet_threshold = 4
+subnet_window = 3600
+subnet_bantime = 14400
+custom_patterns = []
+ignoreip = []

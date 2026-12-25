@@ -1,0 +1,1439 @@
+/// Core deterministic intrusion-prevention engine for clotwall.
+///
+/// Hot path (`record_failure` below `maxretry`) allocates zero heap memory:
+/// - Safe CIDRs are precomputed once at construction.
+/// - Trackers, active IP bans, active subnet bans, and global offense counts are keyed
+///   by `Copy + Eq + Hash` integer structs (`std.sys.IpAddr` / `Cidr`), never strings.
+/// - Sliding-window timestamps live in an inline 16-slot ring buffer per tracked IP,
+///   falling back to an overflow `Vec<u64>` only for jails configured with `maxretry > 16`.
+namespace cw_core;
+
+priv const RING_CAP: u64 = 16u64
+
+@inline
+@overflow(wrap)
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    let r: u64 = a + b
+    if r < a { std.u64.MAX } else { r }
+}
+
+@inline
+@overflow(wrap)
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a { 0u64 } else { a - b }
+}
+
+@inline
+@overflow(wrap)
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    let r: u64 = a * b
+    if r / a != b { std.u64.MAX } else { r }
+}
+
+@inline
+@overflow(wrap)
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let r: u32 = a + b
+    if r < a { std.u32.MAX } else { r }
+}
+
+/// Inline sliding-window timestamp ring buffer (zero heap allocation per offender).
+@derive(Copy)
+priv struct FailureRing {
+    slots: [u64; 16],
+    head: u8,
+    len: u8,
+    last_s: u64,
+    seq: u64,
+}
+
+/// Non-default subnet ban entry (prefixes other than IPv4 /24 or IPv6 /48).
+@derive(Copy)
+priv struct CustomBan {
+    target: Cidr,
+    expires_at_s: u64,
+}
+
+/// Recorded single-host ban event feeding `/24` IPv4 and `/48` IPv6 auto-escalation.
+@derive(Copy)
+priv struct SubnetEvent {
+    subnet: Cidr,
+    ip: std.sys.IpAddr,
+    at_s: u64,
+}
+
+/// Mutable per-jail runtime state.
+priv struct JailState {
+    failures: Map<std.sys.IpAddr, FailureRing>,
+    overflow_failures: Map<std.sys.IpAddr, Vec<u64>>,
+    active_ip_bans: Map<std.sys.IpAddr, u64>,
+    active_subnet_bans: Map<Cidr, u64>,
+    custom_subnet_bans: Vec<CustomBan>,
+    subnet_events: Vec<SubnetEvent>,
+    total_failures: u64,
+    total_bans: u64,
+    total_subnet_bans: u64,
+    total_ignored: u64,
+}
+
+/// Pure, deterministic intrusion-prevention state machine.
+pub struct Engine {
+    priv cfg: GlobalConfig,
+    priv safe_cidrs: Vec<Cidr>,
+    priv runtime_ignores: Vec<Cidr>,
+    priv jail_index: Map<str, u64>,
+    priv jail_states: Vec<JailState>,
+    priv offense_counts: Map<std.sys.IpAddr, u32>,
+    priv active_bans: Vec<BanRecord>,
+    priv has_unconfigured_ban: bool,
+    priv total_tracked: u64,
+    priv next_seq: u64,
+    priv started_at_s: u64,
+    priv lines_processed: u64,
+    priv parse_time_ns_total: u64,
+}
+
+priv fn eng_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for s in xs.view_of() {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn eng_clone_cidr_vec(xs: Vec<Cidr>) -> Vec<Cidr> {
+    let out: Vec<Cidr> = Vec.with_capacity(xs.len())
+    for c in xs.view_of() {
+        out.push(cidr_normalize(c))
+    }
+    out
+}
+
+priv fn clone_jail_config(j: JailConfig) -> JailConfig {
+    JailConfig {
+        name: j.name.clone(),
+        enabled: j.enabled,
+        filter: j.filter.clone(),
+        custom_patterns: eng_clone_str_vec(j.custom_patterns),
+        source: j.source,
+        journal_units: eng_clone_str_vec(j.journal_units),
+        journal_comms: eng_clone_str_vec(j.journal_comms),
+        logpath: j.logpath.clone(),
+        ports: eng_clone_str_vec(j.ports),
+        protocol: j.protocol.clone(),
+        maxretry: j.maxretry,
+        findtime_s: j.findtime_s,
+        bantime_s: j.bantime_s,
+        bantime_increment: j.bantime_increment,
+        bantime_factor: j.bantime_factor,
+        bantime_maxtime_s: j.bantime_maxtime_s,
+        subnet_escalation: j.subnet_escalation,
+        subnet_threshold: j.subnet_threshold,
+        subnet_window_s: j.subnet_window_s,
+        subnet_bantime_s: j.subnet_bantime_s,
+        ignore_cidrs: eng_clone_cidr_vec(j.ignore_cidrs),
+    }
+}
+
+priv fn clone_global_config(cfg: GlobalConfig) -> GlobalConfig {
+    let jails: Vec<JailConfig> = Vec.with_capacity(cfg.jails.len())
+    for j in cfg.jails.view_of() {
+        jails.push(clone_jail_config(j))
+    }
+    GlobalConfig {
+        db_path: cfg.db_path.clone(),
+        firewall: cfg.firewall,
+        nft_table: cfg.nft_table.clone(),
+        nft_reject: cfg.nft_reject,
+        metrics_addr: cfg.metrics_addr.clone(),
+        metrics_enabled: cfg.metrics_enabled,
+        webhook_url: cfg.webhook_url.clone(),
+        webhook_min_interval_s: cfg.webhook_min_interval_s,
+        protect_tailscale: cfg.protect_tailscale,
+        protect_ssh_client: cfg.protect_ssh_client,
+        multi_jail_escalation: cfg.multi_jail_escalation,
+        max_tracked_ips: cfg.max_tracked_ips,
+        shadow_mode: cfg.shadow_mode,
+        ignore_cidrs: eng_clone_cidr_vec(cfg.ignore_cidrs),
+        jails,
+    }
+}
+
+priv fn clone_ban_record(r: BanRecord) -> BanRecord {
+    BanRecord {
+        jail: r.jail.clone(),
+        target: r.target,
+        is_subnet: r.is_subnet,
+        banned_at_s: r.banned_at_s,
+        expires_at_s: r.expires_at_s,
+        offense_count: r.offense_count,
+        reason: r.reason.clone(),
+    }
+}
+
+priv fn new_jail_state() -> JailState {
+    JailState {
+        failures: Map.new(),
+        overflow_failures: Map.new(),
+        active_ip_bans: Map.new(),
+        active_subnet_bans: Map.new(),
+        custom_subnet_bans: Vec.new(),
+        subnet_events: Vec.new(),
+        total_failures: 0u64,
+        total_bans: 0u64,
+        total_subnet_bans: 0u64,
+        total_ignored: 0u64,
+    }
+}
+
+priv fn new_ring(now_s: u64, seq: u64) -> FailureRing {
+    let slots: [u64; 16] = [0u64; 16]
+    slots[0] = now_s
+    FailureRing {
+        slots,
+        head: 0u8,
+        len: 1u8,
+        last_s: now_s,
+        seq,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ring_push_prune(mut r: FailureRing, now_s: u64, cutoff: u64, seq: u64) {
+    // Drop expired (or future after backward clock jump) entries from the front.
+    while r.len > 0u8 {
+        let h: u64 = r.head.to_u64()
+        let ts: u64 = r.slots[h]
+        if ts < cutoff || ts > now_s {
+            r.head = ((h + 1u64) & 15u64).to_u8()
+            r.len = r.len - 1u8
+        } else {
+            break
+        }
+    }
+    // Drop any remaining future entries from the tail.
+    while r.len > 0u8 {
+        let tail: u64 = (r.head.to_u64() + r.len.to_u64() - 1u64) & 15u64
+        if r.slots[tail] > now_s {
+            r.len = r.len - 1u8
+        } else {
+            break
+        }
+    }
+    // Append now_s, overwriting oldest if full.
+    if r.len < 16u8 {
+        let pos: u64 = (r.head.to_u64() + r.len.to_u64()) & 15u64
+        r.slots[pos] = now_s
+        r.len = r.len + 1u8
+    } else {
+        let h: u64 = r.head.to_u64()
+        r.slots[h] = now_s
+        r.head = ((h + 1u64) & 15u64).to_u8()
+    }
+    r.last_s = now_s
+    r.seq = seq
+}
+
+@inline
+priv fn is_default_subnet(c: Cidr) -> bool {
+    match c.addr {
+        std.sys.IpAddr.V4(_) => c.prefix == 24u8,
+        std.sys.IpAddr.V6(_) => c.prefix == 48u8,
+    }
+}
+
+@inline
+priv fn is_subnet_cidr(c: Cidr) -> bool {
+    match c.addr {
+        std.sys.IpAddr.V4(_) => c.prefix < 32u8,
+        std.sys.IpAddr.V6(_) => c.prefix < 128u8,
+    }
+}
+
+priv fn eng_find_jail_index(e: Engine, jail_name: str) -> Option<u64> {
+    e.jail_index.index_of_str_opt(jail_name)
+}
+
+priv fn cidr_list_overlaps(list: [Cidr], net: Cidr) -> bool {
+    for c in list {
+        if cidr_overlaps(net, c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Zero-lockout IP guard. Uses precomputed `e.safe_cidrs` so the hot path allocates nothing.
+priv fn is_ip_protected(e: Engine, jail_idx: u64, ip: std.sys.IpAddr) -> Option<str> {
+    if is_loopback(ip) {
+        return .Some("loopback")
+    }
+    if e.cfg.protect_tailscale && is_tailscale(ip) {
+        return .Some("tailscale")
+    }
+    if is_in_cidr_list(e.safe_cidrs.view_of(), ip) {
+        return .Some("default-safe")
+    }
+    if is_in_cidr_list(e.cfg.ignore_cidrs.view_of(), ip) {
+        return .Some("global-ignore")
+    }
+    if is_in_cidr_list(e.runtime_ignores.view_of(), ip) {
+        return .Some("runtime-ignore")
+    }
+    if jail_idx < e.cfg.jails.len() {
+        if is_in_cidr_list(e.cfg.jails[jail_idx].ignore_cidrs.view_of(), ip) {
+            return .Some("jail-ignore")
+        }
+    }
+    .None
+}
+
+/// Zero-lockout CIDR overlap guard for `manual_ban` and subnet auto-escalation.
+priv fn cidr_overlaps_protected(e: Engine, jail_idx: u64, net: Cidr) -> Option<str> {
+    if cidr_list_overlaps(e.safe_cidrs.view_of(), net) {
+        return .Some("default-safe")
+    }
+    if cidr_list_overlaps(e.cfg.ignore_cidrs.view_of(), net) {
+        return .Some("global-ignore")
+    }
+    if cidr_list_overlaps(e.runtime_ignores.view_of(), net) {
+        return .Some("runtime-ignore")
+    }
+    if jail_idx < e.cfg.jails.len() {
+        if cidr_list_overlaps(e.cfg.jails[jail_idx].ignore_cidrs.view_of(), net) {
+            return .Some("jail-ignore")
+        }
+    }
+    .None
+}
+
+priv fn subnet_overlaps_any_ignored(e: Engine, jail_idx: u64, subnet: Cidr) -> bool {
+    cidr_overlaps_protected(e, jail_idx, subnet) is .Some(_)
+}
+
+priv fn is_ip_banned_in_state(js: JailState, ip: std.sys.IpAddr, now_s: u64) -> bool {
+    if !js.active_ip_bans.is_empty() {
+        if js.active_ip_bans.get_cloned(ip) is .Some(exp) {
+            if exp > now_s {
+                return true
+            }
+        }
+    }
+    if !js.active_subnet_bans.is_empty() {
+        let sn: Cidr = subnet_of(ip)
+        if js.active_subnet_bans.get_cloned(sn) is .Some(exp) {
+            if exp > now_s {
+                return true
+            }
+        }
+    }
+    if !js.custom_subnet_bans.is_empty() {
+        for cb in js.custom_subnet_bans.view_of() {
+            if cb.expires_at_s > now_s && cidr_contains(cb.target, ip) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_active_subnet_ban(js: JailState, subnet: Cidr, now_s: u64) -> bool {
+    if is_default_subnet(subnet) {
+        if js.active_subnet_bans.get_cloned(subnet) is .Some(exp) {
+            return exp > now_s
+        }
+        return false
+    }
+    for cb in js.custom_subnet_bans.view_of() {
+        if cb.target == subnet && cb.expires_at_s > now_s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn upsert_custom_ban(mut list: Vec<CustomBan>, target: Cidr, expires_at_s: u64) {
+    let n: u64 = list.len()
+    for i in 0..n {
+        if list[i].target == target {
+            let s: [CustomBan] = list.slice_mut(i, i + 1)
+            s[0] = CustomBan { target, expires_at_s }
+            return
+        }
+    }
+    list.push(CustomBan { target, expires_at_s })
+}
+
+priv fn remove_custom_ban(mut list: Vec<CustomBan>, target: Cidr) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].target == target {
+            let .Ok(_) = try list.swap_remove(i) else { break }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn remove_ban_index(mut e: Engine, jail_name: str, target: Cidr, is_subnet: bool) {
+    let .Some(ji) = eng_find_jail_index(e, jail_name) else { return }
+    if !is_subnet {
+        let _ = e.jail_states[ji].active_ip_bans.remove(target.addr)
+    } else if is_default_subnet(target) {
+        let _ = e.jail_states[ji].active_subnet_bans.remove(target)
+    } else {
+        remove_custom_ban(mut e.jail_states[ji].custom_subnet_bans, target)
+    }
+}
+
+priv fn upsert_active_ban(mut e: Engine, jidx_opt: Option<u64>, move rec: BanRecord) {
+    if jidx_opt is .Some(ji) {
+        if !rec.is_subnet {
+            e.jail_states[ji].active_ip_bans.insert(rec.target.addr, rec.expires_at_s)
+        } else if is_default_subnet(rec.target) {
+            e.jail_states[ji].active_subnet_bans.insert(rec.target, rec.expires_at_s)
+        } else {
+            upsert_custom_ban(mut e.jail_states[ji].custom_subnet_bans, rec.target, rec.expires_at_s)
+        }
+    } else {
+        e.has_unconfigured_ban = true
+    }
+    let n: u64 = e.active_bans.len()
+    for i in 0..n {
+        if e.active_bans[i].jail == rec.jail && e.active_bans[i].target == rec.target && e.active_bans[i].is_subnet == rec.is_subnet {
+            let s: [BanRecord] = e.active_bans.slice_mut(i, i + 1)
+            s[0] = move rec
+            return
+        }
+    }
+    e.active_bans.push(move rec)
+}
+
+priv fn remove_tracked_ip(mut js: JailState, ip: std.sys.IpAddr) -> bool {
+    let removed: bool = js.failures.remove(ip) is .Some(_)
+    if !js.overflow_failures.is_empty() {
+        let _ = js.overflow_failures.remove(ip)
+    }
+    removed
+}
+
+priv fn evict_expired_in_jail(mut js: JailState, findtime_s: u64, now_s: u64) -> u64 {
+    let cutoff: u64 = sat_sub_u64(now_s, findtime_s)
+    let to_drop: Vec<std.sys.IpAddr> = Vec.new()
+    let keys: [std.sys.IpAddr] = js.failures.keys_view()
+    let vals: [FailureRing] = js.failures.values_view()
+    let n: u64 = keys.len()
+    for i in 0..n {
+        let last_s: u64 = vals[i].last_s
+        if last_s < cutoff || last_s > now_s {
+            to_drop.push(keys[i])
+        }
+    }
+    let dropped: u64 = 0u64
+    for ip in to_drop.view_of() {
+        if remove_tracked_ip(mut js, ip) {
+            dropped += 1u64
+        }
+    }
+    dropped
+}
+
+priv fn evict_below_seq_in_jail(mut js: JailState, cutoff_seq: u64) -> u64 {
+    let to_drop: Vec<std.sys.IpAddr> = Vec.new()
+    let keys: [std.sys.IpAddr] = js.failures.keys_view()
+    let vals: [FailureRing] = js.failures.values_view()
+    let n: u64 = keys.len()
+    for i in 0..n {
+        if vals[i].seq < cutoff_seq {
+            to_drop.push(keys[i])
+        }
+    }
+    let dropped: u64 = 0u64
+    for ip in to_drop.view_of() {
+        if remove_tracked_ip(mut js, ip) {
+            dropped += 1u64
+        }
+    }
+    dropped
+}
+
+priv fn find_oldest_tracked(e: Engine) -> Option<(u64, std.sys.IpAddr, u64)> {
+    let found: bool = false
+    let best_j: u64 = 0u64
+    let best_ip: std.sys.IpAddr = std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED)
+    let best_seq: u64 = std.u64.MAX
+    let nj: u64 = e.jail_states.len()
+    for j in 0..nj {
+        let keys: [std.sys.IpAddr] = e.jail_states[j].failures.keys_view()
+        let vals: [FailureRing] = e.jail_states[j].failures.values_view()
+        let n: u64 = keys.len()
+        for i in 0..n {
+            let s: u64 = vals[i].seq
+            if !found || s < best_seq {
+                found = true
+                best_j = j
+                best_ip = keys[i]
+                best_seq = s
+            }
+        }
+    }
+    if found { .Some((best_j, best_ip, best_seq)) } else { .None }
+}
+
+/// Ensures `e.total_tracked < e.cfg.max_tracked_ips` before inserting a new IP.
+/// Evicts expired entries first, then oldest sequence entries in O(1) amortized batches.
+priv fn evict_if_full(mut e: Engine, now_s: u64) {
+    let limit: u64 = e.cfg.max_tracked_ips
+    if limit == 0u64 || e.total_tracked < limit {
+        return
+    }
+    // Pass 1: evict expired entries across all jails.
+    let nj: u64 = e.jail_states.len()
+    for j in 0..nj {
+        let ft: u64 = e.cfg.jails[j].findtime_s
+        let dropped: u64 = evict_expired_in_jail(mut e.jail_states[j], ft, now_s)
+        e.total_tracked = sat_sub_u64(e.total_tracked, dropped)
+    }
+    if e.total_tracked < limit {
+        return
+    }
+    // Pass 2: evict oldest entries in batches of max(1, limit / 16) for DoS resilience.
+    let raw_batch: u64 = limit / 16u64
+    let batch: u64 = if raw_batch == 0u64 { 1u64 } else { raw_batch }
+    if batch > 1u64 {
+        if find_oldest_tracked(e) is .Some((_, _, min_seq)) {
+            let cutoff_seq: u64 = sat_add_u64(min_seq, batch)
+            for j in 0..nj {
+                let dropped: u64 = evict_below_seq_in_jail(mut e.jail_states[j], cutoff_seq)
+                e.total_tracked = sat_sub_u64(e.total_tracked, dropped)
+            }
+        }
+    }
+    // Exact fallback loop guarantees total_tracked < limit before returning.
+    while e.total_tracked >= limit {
+        let .Some((best_j, best_ip, _)) = find_oldest_tracked(e) else { break }
+        if remove_tracked_ip(mut e.jail_states[best_j], best_ip) {
+            e.total_tracked = sat_sub_u64(e.total_tracked, 1u64)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn compute_ban_duration(
+    bantime_s: u64,
+    bantime_increment: bool,
+    bantime_factor: u32,
+    bantime_maxtime_s: u64,
+    offense_count: u32,
+) -> u64 {
+    if !bantime_increment || offense_count <= 1u32 {
+        return bantime_s
+    }
+    let factor: u64 = if bantime_factor == 0u32 { 1u64 } else { bantime_factor.to_u64() }
+    let raw_exp: u32 = offense_count - 1u32
+    let exp: u32 = if raw_exp > 20u32 { 20u32 } else { raw_exp }
+    let max_d: u64 = if bantime_maxtime_s > 0u64 { bantime_maxtime_s } else { std.u64.MAX }
+    let dur: u64 = bantime_s
+    for _ in 0..exp {
+        dur = sat_mul_u64(dur, factor)
+        if dur >= max_d {
+            return max_d
+        }
+    }
+    if dur > max_d { max_d } else { dur }
+}
+
+priv fn has_other_jail_activity(e: Engine, jail_idx: u64, ip: std.sys.IpAddr, now_s: u64) -> bool {
+    let n: u64 = e.cfg.jails.len()
+    for j in 0..n {
+        if j != jail_idx {
+            let ft: u64 = e.cfg.jails[j].findtime_s
+            if e.jail_states[j].failures.get_view(ip) is .Some(r) {
+                if r.last_s >= sat_sub_u64(now_s, ft) && r.last_s <= now_s {
+                    return true
+                }
+            }
+            if is_ip_banned_in_state(e.jail_states[j], ip, now_s) {
+                return true
+            }
+        }
+    }
+    if e.has_unconfigured_ban {
+        let jail_name: str = e.cfg.jails[jail_idx].name
+        for b in e.active_bans.view_of() {
+            if b.jail != jail_name && b.expires_at_s > now_s && cidr_contains(b.target, ip) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn update_overflow_timestamps(mut list: Vec<u64>, now_s: u64, cutoff: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let ts: u64 = list[i]
+        if ts < cutoff || ts > now_s {
+            let .Ok(_) = try list.swap_remove(i) else { break }
+        } else {
+            i += 1u64
+        }
+    }
+    list.push(now_s)
+    list.len()
+}
+
+priv fn record_subnet_event_and_count(
+    mut events: Vec<SubnetEvent>,
+    subnet: Cidr,
+    ip: std.sys.IpAddr,
+    now_s: u64,
+    window_s: u64,
+) -> u32 {
+    let cutoff: u64 = sat_sub_u64(now_s, window_s)
+    let updated: bool = false
+    let i: u64 = 0u64
+    while i < events.len() {
+        let ev: SubnetEvent = events[i]
+        if ev.at_s < cutoff || ev.at_s > now_s {
+            let .Ok(_) = try events.swap_remove(i) else { break }
+        } else {
+            if ev.subnet == subnet && ev.ip == ip {
+                let s: [SubnetEvent] = events.slice_mut(i, i + 1)
+                s[0] = SubnetEvent { subnet, ip, at_s: now_s }
+                updated = true
+            }
+            i += 1u64
+        }
+    }
+    if !updated {
+        events.push(SubnetEvent { subnet, ip, at_s: now_s })
+    }
+    let count: u32 = 0u32
+    for ev in events.view_of() {
+        if ev.subnet == subnet {
+            count = sat_add_u32(count, 1u32)
+        }
+    }
+    count
+}
+
+/// Create a new `Engine` with precomputed safe CIDRs and indexed jail state.
+pub fn Engine.new(cfg: GlobalConfig, started_at_s: u64) -> Engine {
+    let owned: GlobalConfig = clone_global_config(cfg)
+    let safe_cidrs: Vec<Cidr> = default_safe_cidrs(owned.protect_tailscale)
+    let nj: u64 = owned.jails.len()
+    let jail_index: Map<str, u64> = Map.with_capacity(nj)
+    let jail_states: Vec<JailState> = Vec.with_capacity(nj)
+    for i in 0..nj {
+        jail_index.insert(owned.jails[i].name.clone(), i)
+        jail_states.push(new_jail_state())
+    }
+    Engine {
+        cfg: owned,
+        safe_cidrs,
+        runtime_ignores: Vec.new(),
+        jail_index,
+        jail_states,
+        offense_counts: Map.new(),
+        active_bans: Vec.new(),
+        has_unconfigured_ban: false,
+        total_tracked: 0u64,
+        next_seq: 1u64,
+        started_at_s,
+        lines_processed: 0u64,
+        parse_time_ns_total: 0u64,
+    }
+}
+
+/// Add a runtime allowlist CIDR (e.g. active SSH peer detected at startup).
+pub fn Engine.add_runtime_ignore(mut e: Engine, c: Cidr) {
+    let norm: Cidr = cidr_normalize(c)
+    for existing in e.runtime_ignores.view_of() {
+        if existing == norm {
+            return
+        }
+    }
+    e.runtime_ignores.push(norm)
+}
+
+priv fn insert_offense_bounded(mut e: Engine, ip: std.sys.IpAddr, count: u32) {
+    if e.offense_counts.index_of_opt(ip) is .Some(_) {
+        e.offense_counts.insert(ip, count)
+        return
+    }
+    let limit: u64 = e.cfg.max_tracked_ips
+    if limit > 0u64 && e.offense_counts.len() >= limit {
+        return
+    }
+    e.offense_counts.insert(ip, count)
+}
+
+/// Seed persistent offense history for an IP string (e.g. loaded from SQLite).
+pub fn Engine.seed_offense_count(mut e: Engine, ip_str: str, count: u32) {
+    let parsed: Option<std.sys.IpAddr> = (try std.sys.IpAddr.parse(ip_str.trim())).ok()
+    if parsed is .Some(ip) {
+        insert_offense_bounded(mut e, ip, count)
+    }
+}
+
+/// Return `true` if `target` overlaps any protected CIDR (default safe, global ignore,
+/// runtime ignore, or the named jail's `ignore_cidrs`).
+pub fn Engine.is_target_protected(e: Engine, jail_name: str, target: Cidr) -> bool {
+    let norm: Cidr = cidr_normalize(target)
+    let guard_jidx: u64 = eng_find_jail_index(e, jail_name) ?? e.cfg.jails.len()
+    cidr_overlaps_protected(e, guard_jidx, norm) is .Some(_)
+}
+
+/// Restore an active ban record from persistent storage.
+pub fn Engine.restore_ban(mut e: Engine, rec: BanRecord) {
+    let norm: Cidr = cidr_normalize(rec.target)
+    let clean: BanRecord = BanRecord {
+        jail: rec.jail.clone(),
+        target: norm,
+        is_subnet: rec.is_subnet,
+        banned_at_s: rec.banned_at_s,
+        expires_at_s: rec.expires_at_s,
+        offense_count: rec.offense_count,
+        reason: rec.reason.clone(),
+    }
+    let jidx_opt: Option<u64> = eng_find_jail_index(e, clean.jail)
+    upsert_active_ban(mut e, jidx_opt, move clean)
+}
+
+/// Record parser telemetry for a processed log line.
+pub fn Engine.record_line_stats(mut e: Engine, elapsed_ns: u64) {
+    e.lines_processed = sat_add_u64(e.lines_processed, 1u64)
+    e.parse_time_ns_total = sat_add_u64(e.parse_time_ns_total, elapsed_ns)
+}
+
+/// Process a single authentication/rule failure event.
+/// Allocates zero heap memory for tracked failures below `maxretry`.
+pub fn Engine.record_failure(
+    mut e: Engine,
+    jail_name: str,
+    ip: std.sys.IpAddr,
+    rule_name: str,
+    now_s: u64,
+) -> Vec<EngineAction> {
+    let .Some(jidx) = eng_find_jail_index(e, jail_name) else { return Vec.new() }
+    if !e.cfg.jails[jidx].enabled {
+        return Vec.new()
+    }
+    // 1. Zero-lockout allowlist guard.
+    if is_ip_protected(e, jidx, ip) is .Some(why) {
+        e.jail_states[jidx].total_ignored = sat_add_u64(e.jail_states[jidx].total_ignored, 1u64)
+        let out: Vec<EngineAction> = Vec.new()
+        out.push(EngineAction.Ignored { jail: jail_name.clone(), ip, reason: why })
+        return out
+    }
+    e.jail_states[jidx].total_failures = sat_add_u64(e.jail_states[jidx].total_failures, 1u64)
+    // 2. Duplicate ban suppression (O(1) IP + /24 /48 lookup).
+    if is_ip_banned_in_state(e.jail_states[jidx], ip, now_s) {
+        return Vec.new()
+    }
+    // Read scalar config fields before mutating state.
+    let findtime_s: u64 = e.cfg.jails[jidx].findtime_s
+    let raw_maxretry: u32 = e.cfg.jails[jidx].maxretry
+    let threshold: u64 = if raw_maxretry == 0u32 { 1u64 } else { raw_maxretry.to_u64() }
+    let bantime_s: u64 = e.cfg.jails[jidx].bantime_s
+    let bantime_increment: bool = e.cfg.jails[jidx].bantime_increment
+    let bantime_factor: u32 = e.cfg.jails[jidx].bantime_factor
+    let bantime_maxtime_s: u64 = e.cfg.jails[jidx].bantime_maxtime_s
+    let subnet_escalation: bool = e.cfg.jails[jidx].subnet_escalation
+    let subnet_threshold: u32 = e.cfg.jails[jidx].subnet_threshold
+    let subnet_window_s: u64 = e.cfg.jails[jidx].subnet_window_s
+    let subnet_bantime_s: u64 = e.cfg.jails[jidx].subnet_bantime_s
+
+    let cutoff: u64 = sat_sub_u64(now_s, findtime_s)
+    let seq: u64 = e.next_seq
+    e.next_seq = sat_add_u64(seq, 1u64)
+
+    // 3. Sliding-window failure tracking with bounded memory.
+    let existing_idx: Option<u64> = e.jail_states[jidx].failures.index_of_opt(ip)
+    let count: u64 = 0u64
+    if existing_idx is .Some(ei) {
+        let vals: [FailureRing] = e.jail_states[jidx].failures.values_view_mut()
+        let ring: FailureRing = vals[ei]
+        ring_push_prune(mut ring, now_s, cutoff, seq)
+        vals[ei] = ring
+        if threshold <= RING_CAP {
+            count = ring.len.to_u64()
+        } else {
+            let ov_idx: Option<u64> = e.jail_states[jidx].overflow_failures.index_of_opt(ip)
+            if ov_idx is .Some(oi) {
+                let ov_vals: [Vec<u64>] = e.jail_states[jidx].overflow_failures.values_view_mut()
+                count = update_overflow_timestamps(mut ov_vals[oi], now_s, cutoff)
+            } else {
+                let v: Vec<u64> = Vec.new()
+                v.push(now_s)
+                e.jail_states[jidx].overflow_failures.insert(ip, move v)
+                count = 1u64
+            }
+        }
+    } else {
+        if e.cfg.max_tracked_ips == 0u64 {
+            return Vec.new()
+        }
+        evict_if_full(mut e, now_s)
+        e.jail_states[jidx].failures.insert(ip, new_ring(now_s, seq))
+        e.total_tracked = sat_add_u64(e.total_tracked, 1u64)
+        if threshold > RING_CAP {
+            let v: Vec<u64> = Vec.new()
+            v.push(now_s)
+            e.jail_states[jidx].overflow_failures.insert(ip, move v)
+        }
+        count = 1u64
+    }
+
+    if count < threshold {
+        return Vec.new()
+    }
+
+    // 4. Threshold reached: check multi-jail correlation BEFORE clearing failures.
+    let multi_jail: bool = e.cfg.multi_jail_escalation && has_other_jail_activity(e, jidx, ip, now_s)
+    if remove_tracked_ip(mut e.jail_states[jidx], ip) {
+        e.total_tracked = sat_sub_u64(e.total_tracked, 1u64)
+    }
+
+    let prev_off: u32 = e.offense_counts.get_cloned(ip) ?? 0u32
+    let bump: u32 = if multi_jail { 2u32 } else { 1u32 }
+    let new_off: u32 = sat_add_u32(prev_off, bump)
+    insert_offense_bounded(mut e, ip, new_off)
+
+    let duration_s: u64 = compute_ban_duration(
+        bantime_s,
+        bantime_increment,
+        bantime_factor,
+        bantime_maxtime_s,
+        new_off,
+    )
+    let reason: str = if multi_jail {
+        if rule_name.is_empty() { "multi-jail" } else { "${rule_name} (multi-jail)" }
+    } else {
+        if rule_name.is_empty() { "maxretry" } else { rule_name.clone() }
+    }
+    let rec: BanRecord = BanRecord {
+        jail: jail_name.clone(),
+        target: cidr_from_ip(ip),
+        is_subnet: false,
+        banned_at_s: now_s,
+        expires_at_s: sat_add_u64(now_s, duration_s),
+        offense_count: new_off,
+        reason,
+    }
+    let b_copy: BanRecord = clone_ban_record(rec)
+    let actions: Vec<EngineAction> = Vec.new()
+    upsert_active_ban(mut e, .Some(jidx), move b_copy)
+    e.jail_states[jidx].total_bans = sat_add_u64(e.jail_states[jidx].total_bans, 1u64)
+    actions.push(EngineAction.Ban { record: move rec })
+
+    // 5. Botnet /24 IPv4 and /48 IPv6 subnet auto-escalation with overlap safety guard.
+    if subnet_escalation {
+        let subnet: Cidr = subnet_of(ip)
+        let distinct_count: u32 = record_subnet_event_and_count(
+            mut e.jail_states[jidx].subnet_events,
+            subnet,
+            ip,
+            now_s,
+            subnet_window_s,
+        )
+        let sub_thresh: u32 = if subnet_threshold == 0u32 { 1u32 } else { subnet_threshold }
+        if distinct_count >= sub_thresh && !has_active_subnet_ban(e.jail_states[jidx], subnet, now_s) {
+            if !subnet_overlaps_any_ignored(e, jidx, subnet) {
+                let sub_rec: BanRecord = BanRecord {
+                    jail: jail_name.clone(),
+                    target: subnet,
+                    is_subnet: true,
+                    banned_at_s: now_s,
+                    expires_at_s: sat_add_u64(now_s, subnet_bantime_s),
+                    offense_count: distinct_count,
+                    reason: "subnet-escalation (${distinct_count} hosts)",
+                }
+                let sub_copy: BanRecord = clone_ban_record(sub_rec)
+                upsert_active_ban(mut e, .Some(jidx), move sub_copy)
+                e.jail_states[jidx].total_subnet_bans = sat_add_u64(e.jail_states[jidx].total_subnet_bans, 1u64)
+                actions.push(EngineAction.SubnetBan { record: move sub_rec, trigger_count: distinct_count })
+            }
+        }
+    }
+    actions
+}
+
+/// Manually ban a host IP or CIDR subnet. Refuses unknown jails and any target overlapping a protected CIDR.
+pub fn Engine.manual_ban(
+    mut e: Engine,
+    jail_name: str,
+    target: Cidr,
+    duration_s: u64,
+    reason: str,
+    now_s: u64,
+) -> Vec<EngineAction> {
+    let .Some(ji) = eng_find_jail_index(e, jail_name) else { return Vec.new() }
+    let norm: Cidr = cidr_normalize(target)
+    let actions: Vec<EngineAction> = Vec.new()
+    if cidr_overlaps_protected(e, ji, norm) is .Some(why) {
+        e.jail_states[ji].total_ignored = sat_add_u64(e.jail_states[ji].total_ignored, 1u64)
+        actions.push(EngineAction.Ignored { jail: jail_name.clone(), ip: norm.addr, reason: why })
+        return actions
+    }
+    let is_sub: bool = is_subnet_cidr(norm)
+    let ban_reason: str = if reason.is_empty() { "manual" } else { reason.clone() }
+    let rec: BanRecord = BanRecord {
+        jail: jail_name.clone(),
+        target: norm,
+        is_subnet: is_sub,
+        banned_at_s: now_s,
+        expires_at_s: sat_add_u64(now_s, duration_s),
+        offense_count: 1u32,
+        reason: ban_reason,
+    }
+    let rec_copy: BanRecord = clone_ban_record(rec)
+    upsert_active_ban(mut e, .Some(ji), move rec_copy)
+    if !is_sub {
+        if remove_tracked_ip(mut e.jail_states[ji], norm.addr) {
+            e.total_tracked = sat_sub_u64(e.total_tracked, 1u64)
+        }
+        e.jail_states[ji].total_bans = sat_add_u64(e.jail_states[ji].total_bans, 1u64)
+    } else {
+        e.jail_states[ji].total_subnet_bans = sat_add_u64(e.jail_states[ji].total_subnet_bans, 1u64)
+    }
+    if is_sub {
+        actions.push(EngineAction.SubnetBan { record: move rec, trigger_count: 1u32 })
+    } else {
+        actions.push(EngineAction.Ban { record: move rec })
+    }
+    actions
+}
+
+/// Manually unban an IP or CIDR subnet in a jail and clear pending host failures.
+pub fn Engine.manual_unban(
+    mut e: Engine,
+    jail_name: str,
+    target: Cidr,
+    now_s: u64,
+) -> Vec<EngineAction> {
+    let _ = now_s
+    let .Some(ji) = eng_find_jail_index(e, jail_name) else { return Vec.new() }
+    let norm: Cidr = cidr_normalize(target)
+    let actions: Vec<EngineAction> = Vec.new()
+    let i: u64 = 0u64
+    while i < e.active_bans.len() {
+        if e.active_bans[i].jail == jail_name && e.active_bans[i].target == norm {
+            let b: BanRecord = e.active_bans.swap_remove(i) catch { std.NotFound {} => break }
+            remove_ban_index(mut e, b.jail, b.target, b.is_subnet)
+            if !b.is_subnet {
+                if remove_tracked_ip(mut e.jail_states[ji], b.target.addr) {
+                    e.total_tracked = sat_sub_u64(e.total_tracked, 1u64)
+                }
+            }
+            actions.push(EngineAction.Unban {
+                jail: b.jail,
+                target: b.target,
+                is_subnet: b.is_subnet,
+                reason: "manual",
+            })
+        } else {
+            i += 1u64
+        }
+    }
+    actions
+}
+
+/// Remove and emit `Unban` actions for every active ban with `expires_at_s <= now_s`.
+pub fn Engine.expire_due(mut e: Engine, now_s: u64) -> Vec<EngineAction> {
+    let actions: Vec<EngineAction> = Vec.new()
+    let i: u64 = 0u64
+    while i < e.active_bans.len() {
+        if e.active_bans[i].expires_at_s <= now_s {
+            let b: BanRecord = e.active_bans.swap_remove(i) catch { std.NotFound {} => break }
+            remove_ban_index(mut e, b.jail, b.target, b.is_subnet)
+            actions.push(EngineAction.Unban {
+                jail: b.jail,
+                target: b.target,
+                is_subnet: b.is_subnet,
+                reason: "expired",
+            })
+        } else {
+            i += 1u64
+        }
+    }
+    actions
+}
+
+/// Produce a consistent telemetry snapshot across all jails and active bans.
+pub fn Engine.snapshot(e: Engine, now_s: u64) -> EngineSnapshot {
+    let nj: u64 = e.cfg.jails.len()
+    let ip_counts: Vec<u64> = Vec.filled(nj, 0u64)
+    let sub_counts: Vec<u64> = Vec.filled(nj, 0u64)
+    let active: Vec<BanRecord> = Vec.new()
+    for b in e.active_bans.view_of() {
+        if b.expires_at_s > now_s {
+            active.push(clone_ban_record(b))
+            if eng_find_jail_index(e, b.jail) is .Some(ji) {
+                if b.is_subnet {
+                    let s: [u64] = sub_counts.slice_mut(ji, ji + 1)
+                    s[0] = s[0] + 1u64
+                } else {
+                    let s: [u64] = ip_counts.slice_mut(ji, ji + 1)
+                    s[0] = s[0] + 1u64
+                }
+            }
+        }
+    }
+    let jails: Vec<JailStats> = Vec.with_capacity(nj)
+    for i in 0..nj {
+        jails.push(JailStats {
+            name: e.cfg.jails[i].name.clone(),
+            active_ip_bans: ip_counts[i],
+            active_subnet_bans: sub_counts[i],
+            total_failures: e.jail_states[i].total_failures,
+            total_bans: e.jail_states[i].total_bans,
+            total_subnet_bans: e.jail_states[i].total_subnet_bans,
+            total_ignored: e.jail_states[i].total_ignored,
+            tracked_offenders: e.jail_states[i].failures.len(),
+        })
+    }
+    EngineSnapshot {
+        started_at_s: e.started_at_s,
+        now_s,
+        lines_processed: e.lines_processed,
+        parse_time_ns_total: e.parse_time_ns_total,
+        shadow_mode: e.cfg.shadow_mode,
+        firewall_kind: e.cfg.firewall,
+        jails,
+        active_bans: active,
+    }
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+priv fn test_v4(a: u8, b: u8, c: u8, d: u8) -> std.sys.IpAddr {
+    std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([a, b, c, d]))
+}
+
+priv fn test_v6(
+    b0: u8, b1: u8, b2: u8, b3: u8,
+    b4: u8, b5: u8, b6: u8, b7: u8,
+    b8: u8, b9: u8, b10: u8, b11: u8,
+    b12: u8, b13: u8, b14: u8, b15: u8,
+) -> std.sys.IpAddr {
+    std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([
+        b0, b1, b2, b3, b4, b5, b6, b7,
+        b8, b9, b10, b11, b12, b13, b14, b15,
+    ]))
+}
+
+priv fn test_ssh_config() -> GlobalConfig {
+    let cfg: GlobalConfig = default_global_config()
+    let ssh: JailConfig = default_jail_config("sshd")
+    ssh.maxretry = 3u32
+    ssh.findtime_s = 60u64
+    ssh.bantime_s = 3600u64
+    ssh.bantime_increment = true
+    ssh.bantime_factor = 2u32
+    ssh.bantime_maxtime_s = 14400u64
+    ssh.subnet_escalation = true
+    ssh.subnet_threshold = 3u32
+    ssh.subnet_window_s = 3600u64
+    ssh.subnet_bantime_s = 7200u64
+    cfg.jails.push(move ssh)
+    cfg
+}
+
+priv fn is_ban_action(a: EngineAction) -> bool {
+    match a {
+        EngineAction.Ban { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_subnet_ban_action(a: EngineAction) -> bool {
+    match a {
+        EngineAction.SubnetBan { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_ignored_action(a: EngineAction) -> bool {
+    match a {
+        EngineAction.Ignored { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_unban_action(a: EngineAction) -> bool {
+    match a {
+        EngineAction.Unban { .. } => true,
+        _ => false,
+    }
+}
+
+test "engine_threshold_and_sliding_window" {
+    let e: Engine = Engine.new(test_ssh_config(), 1000u64)
+    let ip: std.sys.IpAddr = test_v4(198, 51, 100, 10)
+    // Two failures at t=1000 and t=1010 -> below maxretry=3.
+    assert e.record_failure("sshd", ip, "failed-pw", 1000u64).len() == 0u64
+    assert e.record_failure("sshd", ip, "failed-pw", 1010u64).len() == 0u64
+    // Advance past findtime=60 so t=1000 drops out; t=1010 stays.
+    assert e.record_failure("sshd", ip, "failed-pw", 1065u64).len() == 0u64
+    // Fourth failure at t=1066 hits 3 failures within [1006, 1066] -> Ban.
+    let acts: Vec<EngineAction> = e.record_failure("sshd", ip, "failed-pw", 1066u64)
+    assert acts.len() == 1u64
+    assert is_ban_action(acts[0])
+    // Duplicate failure while actively banned produces no duplicate ban.
+    assert e.record_failure("sshd", ip, "failed-pw", 1070u64).len() == 0u64
+    let snap: EngineSnapshot = e.snapshot(1070u64)
+    assert snap.jails[0].total_failures == 5u64
+    assert snap.jails[0].total_bans == 1u64
+    assert snap.jails[0].active_ip_bans == 1u64
+    assert snap.jails[0].tracked_offenders == 0u64
+}
+
+test "engine_exponential_backoff_and_cap" {
+    let e: Engine = Engine.new(test_ssh_config(), 0u64)
+    let ip: std.sys.IpAddr = test_v4(203, 0, 113, 5)
+    // Offense 1 -> 3600s (1h).
+    let _ = e.record_failure("sshd", ip, "pw", 100u64)
+    let _ = e.record_failure("sshd", ip, "pw", 101u64)
+    let a1: Vec<EngineAction> = e.record_failure("sshd", ip, "pw", 102u64)
+    assert match a1[0] {
+        EngineAction.Ban { record } => record.offense_count == 1u32 && record.expires_at_s - record.banned_at_s == 3600u64,
+        _ => false,
+    }
+    let _ = e.expire_due(4000u64)
+    // Offense 2 -> 7200s (2h).
+    let _ = e.record_failure("sshd", ip, "pw", 4001u64)
+    let _ = e.record_failure("sshd", ip, "pw", 4002u64)
+    let a2: Vec<EngineAction> = e.record_failure("sshd", ip, "pw", 4003u64)
+    assert match a2[0] {
+        EngineAction.Ban { record } => record.offense_count == 2u32 && record.expires_at_s - record.banned_at_s == 7200u64,
+        _ => false,
+    }
+    let _ = e.expire_due(12000u64)
+    // Offense 3 -> 14400s (4h).
+    let _ = e.record_failure("sshd", ip, "pw", 12001u64)
+    let _ = e.record_failure("sshd", ip, "pw", 12002u64)
+    let a3: Vec<EngineAction> = e.record_failure("sshd", ip, "pw", 12003u64)
+    assert match a3[0] {
+        EngineAction.Ban { record } => record.offense_count == 3u32 && record.expires_at_s - record.banned_at_s == 14400u64,
+        _ => false,
+    }
+    let _ = e.expire_due(30000u64)
+    // Offense 4 -> capped at bantime_maxtime_s = 14400s.
+    let _ = e.record_failure("sshd", ip, "pw", 30001u64)
+    let _ = e.record_failure("sshd", ip, "pw", 30002u64)
+    let a4: Vec<EngineAction> = e.record_failure("sshd", ip, "pw", 30003u64)
+    assert match a4[0] {
+        EngineAction.Ban { record } => record.offense_count == 4u32 && record.expires_at_s - record.banned_at_s == 14400u64,
+        _ => false,
+    }
+}
+
+test "engine_ipv4_and_ipv6_subnet_auto_escalation" {
+    let e: Engine = Engine.new(test_ssh_config(), 0u64)
+    // IPv4 /24 escalation across 3 distinct hosts.
+    let h1: std.sys.IpAddr = test_v4(198, 51, 100, 1)
+    let h2: std.sys.IpAddr = test_v4(198, 51, 100, 2)
+    let h3: std.sys.IpAddr = test_v4(198, 51, 100, 3)
+    for ip in [h1, h2] {
+        let _ = e.record_failure("sshd", ip, "pw", 100u64)
+        let _ = e.record_failure("sshd", ip, "pw", 101u64)
+        let a: Vec<EngineAction> = e.record_failure("sshd", ip, "pw", 102u64)
+        assert a.len() == 1u64 && is_ban_action(a[0])
+    }
+    let _ = e.record_failure("sshd", h3, "pw", 110u64)
+    let _ = e.record_failure("sshd", h3, "pw", 111u64)
+    let a3: Vec<EngineAction> = e.record_failure("sshd", h3, "pw", 112u64)
+    assert a3.len() == 2u64
+    assert is_ban_action(a3[0])
+    assert is_subnet_ban_action(a3[1])
+    let want_v4: Cidr = Cidr { addr: test_v4(198, 51, 100, 0), prefix: 24u8 }
+    assert match a3[1] {
+        EngineAction.SubnetBan { record, trigger_count } => record.is_subnet && record.target == want_v4 && trigger_count == 3u32,
+        _ => false,
+    }
+    // Fourth host inside the banned /24 is already covered -> no duplicate ban.
+    let h4: std.sys.IpAddr = test_v4(198, 51, 100, 99)
+    assert e.record_failure("sshd", h4, "pw", 120u64).len() == 0u64
+
+    // IPv6 /48 escalation across 3 distinct hosts.
+    let v1: std.sys.IpAddr = test_v6(0x20, 0x01, 0x0d, 0xb8, 0xaa, 0xbb, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1)
+    let v2: std.sys.IpAddr = test_v6(0x20, 0x01, 0x0d, 0xb8, 0xaa, 0xbb, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 2)
+    let v3: std.sys.IpAddr = test_v6(0x20, 0x01, 0x0d, 0xb8, 0xaa, 0xbb, 0x00, 0x03, 0, 0, 0, 0, 0, 0, 0, 3)
+    for ip in [v1, v2] {
+        let _ = e.record_failure("sshd", ip, "pw", 200u64)
+        let _ = e.record_failure("sshd", ip, "pw", 201u64)
+        let a: Vec<EngineAction> = e.record_failure("sshd", ip, "pw", 202u64)
+        assert a.len() == 1u64 && is_ban_action(a[0])
+    }
+    let _ = e.record_failure("sshd", v3, "pw", 210u64)
+    let _ = e.record_failure("sshd", v3, "pw", 211u64)
+    let av3: Vec<EngineAction> = e.record_failure("sshd", v3, "pw", 212u64)
+    assert av3.len() == 2u64
+    let want_v6: Cidr = Cidr {
+        addr: test_v6(0x20, 0x01, 0x0d, 0xb8, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        prefix: 48u8,
+    }
+    assert match av3[1] {
+        EngineAction.SubnetBan { record, trigger_count } => record.is_subnet && record.target == want_v6 && trigger_count == 3u32,
+        _ => false,
+    }
+}
+
+test "engine_subnet_escalation_blocked_by_protected_host" {
+    let cfg: GlobalConfig = default_global_config()
+    let ssh: JailConfig = default_jail_config("sshd")
+    ssh.maxretry = 3u32
+    ssh.findtime_s = 60u64
+    ssh.bantime_s = 3600u64
+    ssh.subnet_escalation = true
+    ssh.subnet_threshold = 3u32
+    ssh.subnet_window_s = 3600u64
+    ssh.subnet_bantime_s = 7200u64
+    ssh.ignore_cidrs.push(cidr_from_ip(test_v4(203, 0, 113, 250)))
+    cfg.jails.push(move ssh)
+    let e: Engine = Engine.new(cfg, 0u64)
+
+    let h1: std.sys.IpAddr = test_v4(203, 0, 113, 1)
+    let h2: std.sys.IpAddr = test_v4(203, 0, 113, 2)
+    let h3: std.sys.IpAddr = test_v4(203, 0, 113, 3)
+    for ip in [h1, h2, h3] {
+        let _ = e.record_failure("sshd", ip, "pw", 100u64)
+        let _ = e.record_failure("sshd", ip, "pw", 101u64)
+        let a: Vec<EngineAction> = e.record_failure("sshd", ip, "pw", 102u64)
+        // Only the individual hostile IP is banned; NO SubnetBan may be emitted!
+        assert a.len() == 1u64
+        assert is_ban_action(a[0])
+    }
+    let snap: EngineSnapshot = e.snapshot(105u64)
+    assert snap.jails[0].active_ip_bans == 3u64
+    assert snap.jails[0].active_subnet_bans == 0u64
+    assert snap.jails[0].total_subnet_bans == 0u64
+}
+
+test "engine_zero_lockout_guards" {
+    let e: Engine = Engine.new(test_ssh_config(), 0u64)
+    let ssh_peer: std.sys.IpAddr = test_v4(198, 51, 100, 77)
+    e.add_runtime_ignore(cidr_from_ip(ssh_peer))
+
+    let loopback_v4: std.sys.IpAddr = test_v4(127, 0, 0, 1)
+    let loopback_v6: std.sys.IpAddr = test_v6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+    let ts_ip: std.sys.IpAddr = test_v4(100, 64, 1, 2)
+
+    assert is_ignored_action(e.record_failure("sshd", loopback_v4, "pw", 10u64)[0])
+    assert is_ignored_action(e.record_failure("sshd", loopback_v6, "pw", 10u64)[0])
+    assert is_ignored_action(e.record_failure("sshd", ts_ip, "pw", 10u64)[0])
+    assert is_ignored_action(e.record_failure("sshd", ssh_peer, "pw", 10u64)[0])
+
+    // manual_ban refuses any CIDR overlapping loopback, Tailscale, or runtime ignores.
+    let supernet: Cidr = Cidr { addr: test_v4(100, 64, 0, 0), prefix: 10u8 }
+    let all_v4: Cidr = Cidr { addr: test_v4(0, 0, 0, 0), prefix: 0u8 }
+    let peer_net: Cidr = Cidr { addr: test_v4(198, 51, 100, 0), prefix: 24u8 }
+    assert is_ignored_action(e.manual_ban("sshd", supernet, 3600u64, "oops", 10u64)[0])
+    assert is_ignored_action(e.manual_ban("sshd", all_v4, 3600u64, "oops", 10u64)[0])
+    assert is_ignored_action(e.manual_ban("sshd", peer_net, 3600u64, "oops", 10u64)[0])
+
+    let snap: EngineSnapshot = e.snapshot(10u64)
+    assert snap.jails[0].total_bans == 0u64
+    assert snap.jails[0].total_ignored == 7u64
+}
+
+test "engine_multi_jail_cross_correlation" {
+    let cfg: GlobalConfig = test_ssh_config()
+    let nginx: JailConfig = default_jail_config("nginx")
+    nginx.maxretry = 2u32
+    nginx.findtime_s = 60u64
+    nginx.bantime_s = 3600u64
+    nginx.bantime_increment = true
+    nginx.bantime_factor = 2u32
+    nginx.bantime_maxtime_s = 604800u64
+    cfg.jails.push(move nginx)
+    let e: Engine = Engine.new(cfg, 0u64)
+
+    let ip: std.sys.IpAddr = test_v4(198, 51, 100, 42)
+    // One failure in sshd (not banned yet).
+    assert e.record_failure("sshd", ip, "pw", 100u64).len() == 0u64
+    // Two failures in nginx -> triggers ban with multi-jail escalation (+1 extra offense => 2).
+    assert e.record_failure("nginx", ip, "scan", 101u64).len() == 0u64
+    let acts: Vec<EngineAction> = e.record_failure("nginx", ip, "scan", 102u64)
+    assert acts.len() == 1u64
+    assert match acts[0] {
+        EngineAction.Ban { record } => record.offense_count == 2u32
+            && record.reason.contains("multi-jail")
+            && record.expires_at_s - record.banned_at_s == 7200u64,
+        _ => false,
+    }
+}
+
+test "engine_max_tracked_ips_bounded_eviction" {
+    let cfg: GlobalConfig = default_global_config()
+    cfg.max_tracked_ips = 5u64
+    let ssh: JailConfig = default_jail_config("sshd")
+    ssh.maxretry = 10u32
+    ssh.findtime_s = 60u64
+    cfg.jails.push(move ssh)
+    let e: Engine = Engine.new(cfg, 0u64)
+
+    // Flood 20 distinct IPs: tracked count must stay <= 5.
+    for i in 1..=20u64 {
+        let ip: std.sys.IpAddr = test_v4(198, 51, 100, i.to_u8())
+        assert e.record_failure("sshd", ip, "flood", 100u64 + i).len() == 0u64
+        let snap: EngineSnapshot = e.snapshot(100u64 + i)
+        assert snap.jails[0].tracked_offenders <= 5u64
+    }
+    let final_snap: EngineSnapshot = e.snapshot(130u64)
+    assert final_snap.jails[0].tracked_offenders == 5u64
+}
+
+test "engine_manual_ban_unban_and_expire_due" {
+    let e: Engine = Engine.new(test_ssh_config(), 100u64)
+    let target: Cidr = cidr_from_ip(test_v4(203, 0, 113, 9))
+    let custom_net: Cidr = Cidr { addr: test_v4(192, 0, 2, 0), prefix: 28u8 }
+
+    let mb1: Vec<EngineAction> = e.manual_ban("sshd", target, 50u64, "admin", 100u64)
+    assert mb1.len() == 1u64 && is_ban_action(mb1[0])
+    let mb2: Vec<EngineAction> = e.manual_ban("sshd", custom_net, 200u64, "block", 100u64)
+    assert mb2.len() == 1u64 && is_subnet_ban_action(mb2[0])
+    // Host inside custom /28 ban is suppressed.
+    assert e.record_failure("sshd", test_v4(192, 0, 2, 5), "pw", 110u64).len() == 0u64
+
+    // Manual unban of custom /28.
+    let un: Vec<EngineAction> = e.manual_unban("sshd", custom_net, 120u64)
+    assert un.len() == 1u64 && is_unban_action(un[0])
+
+    // expire_due removes target at t=150.
+    assert e.expire_due(149u64).len() == 0u64
+    let ex: Vec<EngineAction> = e.expire_due(150u64)
+    assert ex.len() == 1u64
+    assert match ex[0] {
+        EngineAction.Unban { target: t, is_subnet, reason, .. } => t == target && !is_subnet && reason == "expired",
+        _ => false,
+    }
+    e.record_line_stats(250u64)
+    let snap: EngineSnapshot = e.snapshot(150u64)
+    assert snap.active_bans.len() == 0u64
+    assert snap.lines_processed == 1u64
+    assert snap.parse_time_ns_total == 250u64
+}
+
+test "engine_seed_offense_and_restore_ban" {
+    let e: Engine = Engine.new(test_ssh_config(), 0u64)
+    let ip: std.sys.IpAddr = test_v4(203, 0, 113, 88)
+    e.seed_offense_count("203.0.113.88", 2u32)
+    let _ = e.record_failure("sshd", ip, "pw", 10u64)
+    let _ = e.record_failure("sshd", ip, "pw", 11u64)
+    let acts: Vec<EngineAction> = e.record_failure("sshd", ip, "pw", 12u64)
+    // Seeded 2 + 1 = offense 3 => 3600 * 2^2 = 14400s.
+    assert match acts[0] {
+        EngineAction.Ban { record } => record.offense_count == 3u32 && record.expires_at_s - record.banned_at_s == 14400u64,
+        _ => false,
+    }
+    let restored: BanRecord = BanRecord {
+        jail: "sshd",
+        target: cidr_from_ip(test_v4(198, 51, 100, 200)),
+        is_subnet: false,
+        banned_at_s: 5u64,
+        expires_at_s: 500u64,
+        offense_count: 1u32,
+        reason: "restored",
+    }
+    e.restore_ban(restored)
+    let snap: EngineSnapshot = e.snapshot(20u64)
+    assert snap.jails[0].active_ip_bans == 2u64
+}
+
+test "engine_overflow_maxretry_above_ring_cap" {
+    let cfg: GlobalConfig = default_global_config()
+    let ssh: JailConfig = default_jail_config("sshd")
+    ssh.maxretry = 20u32
+    ssh.findtime_s = 60u64
+    cfg.jails.push(move ssh)
+    let e: Engine = Engine.new(cfg, 0u64)
+    let ip: std.sys.IpAddr = test_v4(198, 51, 100, 55)
+    for i in 0..19u64 {
+        assert e.record_failure("sshd", ip, "brute", 100u64 + i).len() == 0u64
+    }
+    let acts: Vec<EngineAction> = e.record_failure("sshd", ip, "brute", 119u64)
+    assert acts.len() == 1u64 && is_ban_action(acts[0])
+}
+
+test "engine_is_target_protected" {
+    let cfg: GlobalConfig = test_ssh_config()
+    cfg.ignore_cidrs.push(cidr_from_ip(test_v4(203, 0, 113, 10)))
+    let nginx: JailConfig = default_jail_config("nginx")
+    nginx.ignore_cidrs.push(cidr_from_ip(test_v4(198, 51, 100, 20)))
+    cfg.jails.push(move nginx)
+    let e: Engine = Engine.new(cfg, 0u64)
+    e.add_runtime_ignore(cidr_from_ip(test_v4(192, 0, 2, 30)))
+
+    // Safe, global ignore, and runtime ignore are protected for any jail.
+    assert e.is_target_protected("sshd", cidr_from_ip(test_v4(127, 0, 0, 1)))
+    assert e.is_target_protected("sshd", Cidr { addr: test_v4(100, 64, 0, 0), prefix: 10u8 })
+    assert e.is_target_protected("sshd", Cidr { addr: test_v4(203, 0, 113, 0), prefix: 24u8 })
+    assert e.is_target_protected("sshd", cidr_from_ip(test_v4(192, 0, 2, 30)))
+    // Jail-specific ignore protects only the named jail.
+    assert e.is_target_protected("nginx", Cidr { addr: test_v4(198, 51, 100, 0), prefix: 24u8 })
+    assert !e.is_target_protected("sshd", cidr_from_ip(test_v4(198, 51, 100, 20)))
+    // Unprotected host returns false.
+    assert !e.is_target_protected("sshd", cidr_from_ip(test_v4(198, 51, 100, 99)))
+}
+
+test "engine_manual_ban_and_unban_reject_unknown_jail" {
+    let e: Engine = Engine.new(test_ssh_config(), 100u64)
+    let target: Cidr = cidr_from_ip(test_v4(203, 0, 113, 44))
+
+    assert e.manual_ban("nonexistent", target, 600u64, "typo", 100u64).len() == 0u64
+    assert e.snapshot(100u64).active_bans.len() == 0u64
+
+    let mb: Vec<EngineAction> = e.manual_ban("sshd", target, 600u64, "admin", 100u64)
+    assert mb.len() == 1u64 && is_ban_action(mb[0])
+    assert e.manual_unban("nonexistent", target, 110u64).len() == 0u64
+    assert e.snapshot(110u64).active_bans.len() == 1u64
+}
+
+test "engine_offense_counts_capped_at_max_tracked_ips" {
+    let cfg: GlobalConfig = default_global_config()
+    cfg.max_tracked_ips = 2u64
+    let ssh: JailConfig = default_jail_config("sshd")
+    ssh.maxretry = 1u32
+    ssh.findtime_s = 60u64
+    ssh.bantime_s = 100u64
+    ssh.bantime_increment = true
+    ssh.bantime_factor = 2u32
+    ssh.bantime_maxtime_s = 10000u64
+    ssh.subnet_escalation = false
+    cfg.jails.push(move ssh)
+    let e: Engine = Engine.new(cfg, 0u64)
+
+    let ip1: std.sys.IpAddr = test_v4(198, 51, 100, 1)
+    let ip2: std.sys.IpAddr = test_v4(198, 51, 100, 2)
+    let ip3: std.sys.IpAddr = test_v4(198, 51, 100, 3)
+
+    assert e.record_failure("sshd", ip1, "pw", 100u64).len() == 1u64
+    assert e.record_failure("sshd", ip2, "pw", 100u64).len() == 1u64
+    // At capacity: ip3 is banned but not inserted into offense_counts.
+    let a3_first: Vec<EngineAction> = e.record_failure("sshd", ip3, "pw", 100u64)
+    assert a3_first.len() == 1u64
+    e.seed_offense_count("203.0.113.99", 5u32)
+    assert e.offense_counts.len() == 2u64
+
+    let _ = e.expire_due(300u64)
+    // Existing offender ip1 escalates to offense 2; unstored ip3 stays at offense 1.
+    let a1_second: Vec<EngineAction> = e.record_failure("sshd", ip1, "pw", 301u64)
+    assert match a1_second[0] {
+        EngineAction.Ban { record } => record.offense_count == 2u32,
+        _ => false,
+    }
+    let a3_second: Vec<EngineAction> = e.record_failure("sshd", ip3, "pw", 301u64)
+    assert match a3_second[0] {
+        EngineAction.Ban { record } => record.offense_count == 1u32,
+        _ => false,
+    }
+    assert e.offense_counts.len() == 2u64
+}

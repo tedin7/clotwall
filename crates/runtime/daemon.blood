@@ -1,0 +1,921 @@
+namespace cw_runtime;
+
+priv const POLL_SLICE_NS: u64 = 200_000_000u64;
+priv const EXPIRE_INTERVAL_S: u64 = 5u64;
+priv const PRUNE_INTERVAL_S: u64 = 3600u64;
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let line: str = std.text.concat(s, "\n")
+    let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+}
+
+priv fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn now_epoch_s() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+/// Extract the first whitespace-delimited IP token from an SSH environment variable value
+/// (`SSH_CONNECTION` or `SSH_CLIENT`) and convert it to a host CIDR.
+pub fn parse_ssh_env_cidr(raw: str) -> Option<cw_core.Cidr> {
+    let n: u64 = raw.len
+    let start: u64 = 0u64
+    while start < n && is_ascii_ws(raw.byte(start)) {
+        start = start + 1u64
+    }
+    if start >= n {
+        return Option.None
+    }
+    let end: u64 = start
+    while end < n && !is_ascii_ws(raw.byte(end)) {
+        end = end + 1u64
+    }
+    let token: str = raw[start..end].clone()
+    match cw_core.parse_ip_token(token) {
+        .Some(ip) => Option.Some(cw_core.cidr_from_ip(ip)),
+        .None => Option.None,
+    }
+}
+
+priv fn push_unique_cidr(mut list: Vec<cw_core.Cidr>, c: cw_core.Cidr) {
+    for i in 0u64..list.len() {
+        if list[i] == c {
+            return
+        }
+    }
+    list.push(c)
+}
+
+/// Detect the operator's active SSH client IP(s) from `SSH_CONNECTION` and `SSH_CLIENT`
+/// so interactive admin sessions are automatically protected from accidental lockout.
+pub fn detect_ssh_client_cidrs() -> Vec<cw_core.Cidr> needs { std.sys.Env } {
+    let out: Vec<cw_core.Cidr> = Vec.new()
+    match std.sys.Env.var("SSH_CONNECTION") {
+        .Some(val) => match parse_ssh_env_cidr(val) {
+            .Some(c) => push_unique_cidr(mut out, c),
+            .None => (),
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("SSH_CLIENT") {
+        .Some(val) => match parse_ssh_env_cidr(val) {
+            .Some(c) => push_unique_cidr(mut out, c),
+            .None => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.len == 0u64 {
+        return false
+    }
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.len == 0u64 {
+        return false
+    }
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn has_ini_suffix(name: str) -> bool {
+    std.text.ends_with(name, ".conf") || std.text.ends_with(name, ".local")
+}
+
+priv fn join_dir_entry(dir: str, name: str) -> str {
+    if dir.len == 0u64 {
+        return name.clone()
+    }
+    if dir.byte(dir.len - 1u64) == 47u8 {
+        std.text.concat(dir, name)
+    } else {
+        let with_slash: str = std.text.concat(dir, "/")
+        std.text.concat(with_slash, name)
+    }
+}
+
+priv fn sort_names(mut names: Vec<str>) {
+    let n: u64 = names.len()
+    for i in 1u64..n {
+        let key: str = names[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: str = names[j - 1u64]
+            if std.text.cmp(prev, key) is std.Ordering.Greater {
+                let _ = try names.set(j, prev.clone())
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        let _ = try names.set(j, key)
+    }
+}
+
+priv fn read_config_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        Result.Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => Result.Err(std.text.show(std.sys.io(kind, ep))),
+        std.Malformed { .. } => Result.Err("invalid UTF-8 in config file"),
+    }
+}
+
+/// Load and merge configuration from optional fail2ban INI paths and a clotwall TOML path.
+/// Order: defaults -> `f2b_jail_local` -> sorted `*.conf` then sorted `*.local` in `f2b_jail_d` -> `toml_path`.
+/// If no jails are defined after loading, injects `cw_core.preset_sshd_jail()`.
+pub fn load_config_from_paths(
+    toml_path: str,
+    f2b_jail_local: str,
+    f2b_jail_d: str,
+) -> Result<cw_core.GlobalConfig, str> needs { std.sys.Fs } {
+    let cfg: cw_core.GlobalConfig = cw_core.default_global_config()
+
+    if path_exists(f2b_jail_local) {
+        match read_config_text(f2b_jail_local) {
+            .Ok(text) => cw_core.apply_fail2ban_ini(mut cfg, text),
+            .Err(msg) => return .Err("failed to read fail2ban config '${f2b_jail_local}': ${msg}"),
+        }
+    }
+
+    if path_is_dir(f2b_jail_d) {
+        let entries_res: Result<Vec<std.sys.DirEntry>, str> = try {
+            Result.Ok(std.sys.Fs.list(f2b_jail_d)?)
+        } catch {
+            e => Result.Err(std.text.show(e)),
+        }
+        match entries_res {
+            .Err(msg) => return .Err("failed to list fail2ban directory '${f2b_jail_d}': ${msg}"),
+            .Ok(entries) => {
+                let conf_files: Vec<str> = Vec.new()
+                let local_files: Vec<str> = Vec.new()
+                for i in 0u64..entries.len() {
+                    let e: std.sys.DirEntry = entries[i]
+                    let is_file_like: bool = (e.kind is std.sys.FileKind.File) || (e.kind is std.sys.FileKind.Symlink)
+                    if !is_file_like {
+                        continue
+                    }
+                    if std.text.ends_with(e.name, ".conf") {
+                        conf_files.push(e.name.clone())
+                    } else if std.text.ends_with(e.name, ".local") {
+                        local_files.push(e.name.clone())
+                    }
+                }
+                sort_names(mut conf_files)
+                sort_names(mut local_files)
+                for i in 0u64..conf_files.len() {
+                    let full_path: str = join_dir_entry(f2b_jail_d, conf_files[i])
+                    match read_config_text(full_path) {
+                        .Ok(text) => cw_core.apply_fail2ban_ini(mut cfg, text),
+                        .Err(msg) => return .Err("failed to read fail2ban drop-in '${full_path}': ${msg}"),
+                    }
+                }
+                for i in 0u64..local_files.len() {
+                    let full_path: str = join_dir_entry(f2b_jail_d, local_files[i])
+                    match read_config_text(full_path) {
+                        .Ok(text) => cw_core.apply_fail2ban_ini(mut cfg, text),
+                        .Err(msg) => return .Err("failed to read fail2ban drop-in '${full_path}': ${msg}"),
+                    }
+                }
+            },
+        }
+    }
+
+    if path_exists(toml_path) {
+        match read_config_text(toml_path) {
+            .Ok(text) => {
+                match cw_core.apply_clotwall_toml(mut cfg, text) {
+                    .Ok(_) => (),
+                    .Err(msg) => return .Err("invalid TOML config '${toml_path}': ${msg}"),
+                }
+            },
+            .Err(msg) => return .Err("failed to read TOML config '${toml_path}': ${msg}"),
+        }
+    }
+
+    if cfg.jails.len() == 0u64 {
+        cfg.jails.push(cw_core.preset_sshd_jail())
+    }
+
+    .Ok(cfg)
+}
+
+priv fn close_signal_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Process } {
+    provide { std.sys.Signals.Live } {
+        let _ = try { std.sys.Signals.close(move w)? } catch { _ => () }
+    }
+}
+
+priv fn close_control_opt(move opt: Option<ControlServer>) needs { std.sys.Net } {
+    match opt {
+        .Some(srv) => ControlServer.close(move srv),
+        .None => (),
+    }
+}
+
+priv fn try_accept_control_opt(
+    move opt: Option<ControlServer>,
+) -> (Option<ControlServer>, Option<std.os.Fd>) needs { std.sys.Net } {
+    match opt {
+        .Some(srv) => {
+            let conn_opt: Option<std.os.Fd> = ControlServer.try_accept(mut srv)
+            (Option.Some(srv), conn_opt)
+        },
+        .None => (Option.None, Option.None),
+    }
+}
+
+priv fn handle_control_opt(
+    move opt: Option<ControlServer>,
+    move conn: std.os.Fd,
+    snap: cw_core.EngineSnapshot,
+) -> (Option<ControlServer>, ControlCommand) needs { std.sys.Net, std.sys.Clock } {
+    match opt {
+        .Some(srv) => {
+            let cmd: ControlCommand = ControlServer.handle_conn(mut srv, move conn, snap)
+            (Option.Some(srv), cmd)
+        },
+        .None => {
+            std.sys.Net.close_quiet(move conn)
+            (Option.None, ControlCommand.None)
+        },
+    }
+}
+
+priv fn find_filter_index(names: Vec<str>, target: str) -> Option<u64> {
+    for i in 0u64..names.len() {
+        if names[i] == target {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn apply_engine_actions(
+    actions: Vec<cw_core.EngineAction>,
+    mut fw: Firewall,
+    mut store: Store,
+    mut webhook: WebhookDispatcher,
+    now_s: u64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+    for i in 0u64..actions.len() {
+        match actions[i] {
+            cw_core.EngineAction.Ban { record } => {
+                let target_s: str = cw_core.cidr_text(record.target)
+                let dur_s: u64 = if record.expires_at_s >= record.banned_at_s {
+                    record.expires_at_s - record.banned_at_s
+                } else {
+                    0u64
+                }
+                match fw.apply_ban(record, now_s) {
+                    .Ok(_) => (),
+                    .Err(msg) => err_line("[clotwall] warn: firewall ban failed for ${target_s}: ${msg}"),
+                }
+                match store.save_ban(record) {
+                    .Ok(_) => (),
+                    .Err(msg) => err_line("[clotwall] warn: store save_ban failed for ${target_s}: ${msg}"),
+                }
+                store.record_audit(now_s, "ban", record.jail, target_s, dur_s, record.reason)
+                webhook.notify_ban(record, false, 1u32, now_s)
+                out_line("[clotwall] BAN jail=${record.jail} target=${target_s} dur=${dur_s}s offense=${record.offense_count} reason=${record.reason}")
+            },
+            cw_core.EngineAction.SubnetBan { record, trigger_count } => {
+                let target_s: str = cw_core.cidr_text(record.target)
+                let dur_s: u64 = if record.expires_at_s >= record.banned_at_s {
+                    record.expires_at_s - record.banned_at_s
+                } else {
+                    0u64
+                }
+                match fw.apply_ban(record, now_s) {
+                    .Ok(_) => (),
+                    .Err(msg) => err_line("[clotwall] warn: firewall subnet ban failed for ${target_s}: ${msg}"),
+                }
+                match store.save_ban(record) {
+                    .Ok(_) => (),
+                    .Err(msg) => err_line("[clotwall] warn: store save_ban failed for ${target_s}: ${msg}"),
+                }
+                store.record_audit(now_s, "subnet_ban", record.jail, target_s, dur_s, record.reason)
+                webhook.notify_ban(record, true, trigger_count, now_s)
+                out_line("[clotwall] SUBNET_BAN jail=${record.jail} target=${target_s} dur=${dur_s}s hosts=${trigger_count} reason=${record.reason}")
+            },
+            cw_core.EngineAction.Unban { jail, target, is_subnet, reason } => {
+                let target_s: str = cw_core.cidr_text(target)
+                match fw.apply_unban(jail, target) {
+                    .Ok(_) => (),
+                    .Err(msg) => err_line("[clotwall] warn: firewall unban failed for ${target_s}: ${msg}"),
+                }
+                match store.remove_ban(jail, target_s) {
+                    .Ok(_) => (),
+                    .Err(msg) => err_line("[clotwall] warn: store remove_ban failed for ${target_s}: ${msg}"),
+                }
+                store.record_audit(now_s, "unban", jail, target_s, 0u64, reason)
+                out_line("[clotwall] UNBAN jail=${jail} target=${target_s} subnet=${is_subnet} reason=${reason}")
+            },
+            cw_core.EngineAction.Ignored { jail: _, ip: _, reason: _ } => (),
+        }
+    }
+}
+
+priv fn run_daemon_loop(
+    move sig_watcher: std.sys.SignalWatcher,
+    move store: Store,
+    move ctrl_opt: Option<ControlServer>,
+    has_ctrl: bool,
+    move sources: LogSources,
+    mut engine: cw_core.Engine,
+    mut fw: Firewall,
+    mut webhook: WebhookDispatcher,
+    filter_names: Vec<str>,
+    filters: Vec<cw_core.CompiledFilter>,
+    start_s: u64,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+    let last_expire_s: u64 = start_s
+    let last_prune_s: u64 = start_s
+    let running: bool = true
+
+    while running {
+        // 1. Check pending POSIX signals without blocking.
+        let sig_res: Option<std.sys.Signal> = provide { std.sys.Signals.Live } {
+            try {
+                std.sys.Signals.try_recv(sig_watcher)?
+            } catch {
+                _ => Option.None,
+            }
+        }
+        match sig_res {
+            .Some(sig) => match sig {
+                std.sys.Signal.Int | std.sys.Signal.Term => {
+                    running = false
+                    break
+                },
+                std.sys.Signal.Hup => {
+                    let hup_now: u64 = now_epoch_s()
+                    out_line("[clotwall] received SIGHUP; running expiration and prune pass")
+                    let expired_hup: Vec<cw_core.EngineAction> = cw_core.Engine.expire_due(mut engine, hup_now)
+                    apply_engine_actions(expired_hup, mut fw, mut store, mut webhook, hup_now)
+                    let pruned_hup: u64 = store.prune_expired(hup_now)
+                    out_line("[clotwall] SIGHUP prune removed ${pruned_hup} rows")
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+
+        let now_s: u64 = now_epoch_s()
+
+        // 2. Poll log sources and evaluate compiled filters.
+        let lines: Vec<LogLine> = LogSources.poll(mut sources, POLL_SLICE_NS, now_s)
+        for i in 0u64..lines.len() {
+            let item: LogLine = lines[i]
+            match find_filter_index(filter_names, item.jail) {
+                .Some(idx) => {
+                    let t0: u64 = std.sys.Clock.now()
+                    let m_opt: Option<cw_core.FilterMatch> = cw_core.match_line(filters[idx], item.line)
+                    let t1: u64 = std.sys.Clock.now()
+                    let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+                    cw_core.Engine.record_line_stats(mut engine, elapsed_ns)
+                    match m_opt {
+                        .Some(m) => {
+                            let actions: Vec<cw_core.EngineAction> = cw_core.Engine.record_failure(
+                                mut engine,
+                                item.jail,
+                                m.ip,
+                                m.rule_name,
+                                now_s,
+                            )
+                            apply_engine_actions(actions, mut fw, mut store, mut webhook, now_s)
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+
+        // 3. Poll local HTTP control / metrics server if bound; clone snapshot only on connect.
+        if has_ctrl {
+            let (next_ctrl_a, conn_opt): (Option<ControlServer>, Option<std.os.Fd>) = try_accept_control_opt(move ctrl_opt)
+            ctrl_opt = next_ctrl_a
+            match move conn_opt {
+                .Some(conn) => {
+                    let snap: cw_core.EngineSnapshot = cw_core.Engine.snapshot(engine, now_s)
+                    let (next_ctrl_b, cmd): (Option<ControlServer>, ControlCommand) = handle_control_opt(move ctrl_opt, move conn, snap)
+                    ctrl_opt = next_ctrl_b
+                    match cmd {
+                        ControlCommand.None => (),
+                        ControlCommand.Ban { jail, target, duration_s } => {
+                            match cw_core.parse_cidr(target) {
+                                .Some(cidr) => {
+                                    let actions: Vec<cw_core.EngineAction> = cw_core.Engine.manual_ban(
+                                        mut engine,
+                                        jail,
+                                        cidr,
+                                        duration_s,
+                                        "manual",
+                                        now_s,
+                                    )
+                                    apply_engine_actions(actions, mut fw, mut store, mut webhook, now_s)
+                                },
+                                .None => err_line("[clotwall] warn: ignored manual ban with invalid CIDR '${target}'"),
+                            }
+                        },
+                        ControlCommand.Unban { jail, target } => {
+                            match cw_core.parse_cidr(target) {
+                                .Some(cidr) => {
+                                    let actions: Vec<cw_core.EngineAction> = cw_core.Engine.manual_unban(
+                                        mut engine,
+                                        jail,
+                                        cidr,
+                                        now_s,
+                                    )
+                                    apply_engine_actions(actions, mut fw, mut store, mut webhook, now_s)
+                                },
+                                .None => err_line("[clotwall] warn: ignored manual unban with invalid CIDR '${target}'"),
+                            }
+                        },
+                        ControlCommand.Reload => {
+                            out_line("[clotwall] reload requested via HTTP control API; restart daemon to apply config changes")
+                        },
+                    }
+                },
+                .None => (),
+            }
+        }
+
+        // 4. Periodic ban expiration (every 5s).
+        if now_s >= last_expire_s && (now_s - last_expire_s) >= EXPIRE_INTERVAL_S {
+            last_expire_s = now_s
+            let expired: Vec<cw_core.EngineAction> = cw_core.Engine.expire_due(mut engine, now_s)
+            apply_engine_actions(expired, mut fw, mut store, mut webhook, now_s)
+        }
+
+        // 5. Periodic SQLite pruning (every 3600s).
+        if now_s >= last_prune_s && (now_s - last_prune_s) >= PRUNE_INTERVAL_S {
+            last_prune_s = now_s
+            let pruned: u64 = store.prune_expired(now_s)
+            if pruned > 0u64 {
+                out_line("[clotwall] pruned ${pruned} expired DB rows")
+            }
+        }
+    }
+
+    LogSources.close(move sources)
+    close_control_opt(move ctrl_opt)
+    Store.close(move store)
+    close_signal_quiet(move sig_watcher)
+    out_line("[clotwall] shutdown complete")
+    0u8
+}
+
+/// Run the clotwall intrusion-prevention daemon loop until `SIGINT` or `SIGTERM`.
+pub fn run_daemon(
+    cfg: cw_core.GlobalConfig,
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+    // Validate config and compile filters for all enabled jails before touching kernel/DB state.
+    let val_errors: Vec<str> = cw_core.validate_config(cfg)
+    if val_errors.len() > 0u64 {
+        for i in 0u64..val_errors.len() {
+            err_line("[clotwall] config error: ${val_errors[i]}")
+        }
+        return 1u8
+    }
+
+    let enabled_jails: Vec<cw_core.JailConfig> = Vec.new()
+    let filter_names: Vec<str> = Vec.new()
+    let filters: Vec<cw_core.CompiledFilter> = Vec.new()
+    for i in 0u64..cfg.jails.len() {
+        let jail: cw_core.JailConfig = cfg.jails[i]
+        if !jail.enabled {
+            continue
+        }
+        match cw_core.compile_filter_for_jail(jail) {
+            .Ok(compiled) => {
+                enabled_jails.push(jail.clone())
+                filter_names.push(jail.name.clone())
+                filters.push(compiled)
+            },
+            .Err(msg) => {
+                err_line("[clotwall] failed to compile filter for jail '${jail.name}': ${msg}")
+                return 1u8
+            },
+        }
+    }
+    if enabled_jails.len() == 0u64 {
+        err_line("[clotwall] error: no enabled jails configured")
+        return 1u8
+    }
+
+    // Open POSIX signal watcher (SIGINT, SIGTERM, SIGHUP).
+    let sig_list: Vec<std.sys.Signal> = [
+        std.sys.Signal.Int,
+        std.sys.Signal.Term,
+        std.sys.Signal.Hup,
+    ]
+    let sig_res: Result<std.sys.SignalWatcher, str> = provide { std.sys.Signals.Live } {
+        try {
+            Result.Ok(std.sys.Signals.open(sig_list)?)
+        } catch {
+            e => Result.Err(std.text.show(e)),
+        }
+    }
+    let sig_watcher: std.sys.SignalWatcher = match move sig_res {
+        .Ok(w) => w,
+        .Err(msg) => {
+            err_line("[clotwall] failed to open signal watcher: ${msg}")
+            return 1u8
+        },
+    }
+
+    // Open SQLite store (:memory: in shadow_mode so shadow runs never touch production DB).
+    let store_res: Result<Store, str> = if cfg.shadow_mode {
+        Store.open_memory()
+    } else {
+        Store.open(cfg.db_path)
+    }
+    let store: Store = match move store_res {
+        .Ok(s) => s,
+        .Err(msg) => {
+            err_line("[clotwall] failed to open state store: ${msg}")
+            close_signal_quiet(move sig_watcher)
+            return 1u8
+        },
+    }
+
+    let start_s: u64 = now_epoch_s()
+
+    // Initialize core engine, protect SSH client IP(s), restore offense history & active bans.
+    let engine: cw_core.Engine = cw_core.Engine.new(cfg, start_s)
+    if cfg.protect_ssh_client {
+        let ssh_cidrs: Vec<cw_core.Cidr> = detect_ssh_client_cidrs()
+        for i in 0u64..ssh_cidrs.len() {
+            let c: cw_core.Cidr = ssh_cidrs[i]
+            cw_core.Engine.add_runtime_ignore(mut engine, c)
+            out_line("[clotwall] protecting active SSH client ${cw_core.cidr_text(c)}")
+        }
+    }
+
+    let history: Vec<(str, u32)> = store.load_offense_history()
+    for i in 0u64..history.len() {
+        cw_core.Engine.seed_offense_count(mut engine, history[i].0, history[i].1)
+    }
+
+    let raw_restored_bans: Vec<cw_core.BanRecord> = store.load_active_bans(start_s)
+    let restored_bans: Vec<cw_core.BanRecord> = Vec.new()
+    for i in 0u64..raw_restored_bans.len() {
+        let rec: cw_core.BanRecord = raw_restored_bans[i]
+        let target_s: str = cw_core.cidr_text(rec.target)
+        if cw_core.Engine.is_target_protected(engine, rec.jail, rec.target) {
+            out_line("[clotwall] skipping protected restored ban jail=${rec.jail} target=${target_s}; removing from store")
+            match store.remove_ban(rec.jail, target_s) {
+                .Ok(_) => (),
+                .Err(msg) => err_line("[clotwall] warn: store remove_ban failed for protected target ${target_s}: ${msg}"),
+            }
+        } else {
+            cw_core.Engine.restore_ban(mut engine, rec)
+            restored_bans.push(rec.clone())
+        }
+    }
+
+    // Initialize firewall backend (Firewall.new forces DryRun automatically when shadow_mode is true).
+    let fw: Firewall = Firewall.new(cfg)
+    match fw.init(enabled_jails) {
+        .Ok(_) => (),
+        .Err(msg) => {
+            if !cfg.shadow_mode {
+                err_line("[clotwall] fatal: firewall init failed: ${msg}")
+                Store.close(move store)
+                close_signal_quiet(move sig_watcher)
+                return 1u8
+            }
+            err_line("[clotwall] warn: firewall init reported error in shadow mode: ${msg}")
+        },
+    }
+    for i in 0u64..restored_bans.len() {
+        match fw.apply_ban(restored_bans[i], start_s) {
+            .Ok(_) => (),
+            .Err(msg) => {
+                let target_s: str = cw_core.cidr_text(restored_bans[i].target)
+                err_line("[clotwall] warn: failed to re-apply restored ban ${target_s}: ${msg}")
+            },
+        }
+    }
+
+    // Bind optional local HTTP metrics / control server.
+    let has_ctrl: bool = false
+    let ctrl_opt: Option<ControlServer> = if cfg.metrics_enabled {
+        match ControlServer.bind(cfg.metrics_addr) {
+            .Ok(srv) => {
+                has_ctrl = true
+                out_line("[clotwall] control/metrics server listening on ${cfg.metrics_addr}")
+                Option.Some(srv)
+            },
+            .Err(msg) => {
+                err_line("[clotwall] warn: control/metrics server disabled (${cfg.metrics_addr}): ${msg}")
+                Option.None
+            },
+        }
+    } else {
+        Option.None
+    }
+
+    let webhook: WebhookDispatcher = WebhookDispatcher.new(cfg.webhook_url, cfg.webhook_min_interval_s)
+    let sources: LogSources = LogSources.start(enabled_jails)
+
+    let mode_s: str = if cfg.shadow_mode { "shadow" } else { cw_core.firewall_kind_str(cfg.firewall) }
+    out_line("[clotwall] started v${cw_core.VERSION} mode=${mode_s} jails=${enabled_jails.len()} restored_bans=${restored_bans.len()} history=${history.len()}")
+
+    run_daemon_loop(
+        move sig_watcher,
+        move store,
+        move ctrl_opt,
+        has_ctrl,
+        move sources,
+        mut engine,
+        mut fw,
+        mut webhook,
+        filter_names,
+        filters,
+        start_s,
+    )
+}
+
+priv fn push_unique_str(mut list: Vec<str>, val: str) {
+    for i in 0u64..list.len() {
+        if list[i] == val {
+            return
+        }
+    }
+    list.push(val.clone())
+}
+
+/// Replay a log file through a jail's compiled filter and a fresh dry-run `Engine`,
+/// reporting match counts, simulated bans/escalations, ignored hits, and parse latency.
+pub fn run_test_filter(
+    cfg: cw_core.GlobalConfig,
+    jail_name: str,
+    log_path: str,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if cfg.jails.len() == 0u64 {
+        err_line("[clotwall] error: no jails configured")
+        return 1u8
+    }
+    let found_idx: Option<u64> = if jail_name.len == 0u64 {
+        Option.Some(0u64)
+    } else {
+        let idx_opt: Option<u64> = Option.None
+        for i in 0u64..cfg.jails.len() {
+            if cfg.jails[i].name == jail_name {
+                idx_opt = Option.Some(i)
+                break
+            }
+        }
+        idx_opt
+    }
+    let .Some(jidx) = found_idx else {
+        err_line("[clotwall] error: jail '${jail_name}' not found")
+        return 1u8
+    }
+    let jail: cw_core.JailConfig = cfg.jails[jidx]
+    let filter: cw_core.CompiledFilter = match cw_core.compile_filter_for_jail(jail) {
+        .Ok(f) => f,
+        .Err(msg) => {
+            err_line("[clotwall] error: failed to compile filter for '${jail.name}': ${msg}")
+            return 1u8
+        },
+    }
+    let lines: Vec<str> = match read_file_lines(log_path) {
+        .Ok(ls) => ls,
+        .Err(msg) => {
+            err_line("[clotwall] error: failed to read log file '${log_path}': ${msg}")
+            return 1u8
+        },
+    }
+
+    let dry_cfg: cw_core.GlobalConfig = cw_core.GlobalConfig {
+        db_path: ":memory:",
+        firewall: cw_core.FirewallKind.DryRun,
+        nft_table: cfg.nft_table.clone(),
+        nft_reject: cfg.nft_reject,
+        metrics_addr: cfg.metrics_addr.clone(),
+        metrics_enabled: false,
+        webhook_url: "",
+        webhook_min_interval_s: cfg.webhook_min_interval_s,
+        protect_tailscale: cfg.protect_tailscale,
+        protect_ssh_client: false,
+        multi_jail_escalation: cfg.multi_jail_escalation,
+        max_tracked_ips: cfg.max_tracked_ips,
+        shadow_mode: true,
+        ignore_cidrs: cfg.ignore_cidrs.clone(),
+        jails: [jail.clone()],
+    }
+
+    let now_s: u64 = now_epoch_s()
+    let engine: cw_core.Engine = cw_core.Engine.new(dry_cfg, now_s)
+
+    let matched_lines: u64 = 0u64
+    let total_ns: u64 = 0u64
+    let unique_ips: Vec<str> = Vec.new()
+    let banned_ips: Vec<str> = Vec.new()
+    let escalated_subnets: Vec<str> = Vec.new()
+    let ignored_hits: u64 = 0u64
+
+    for i in 0u64..lines.len() {
+        let line: str = lines[i]
+        let t0: u64 = std.sys.Clock.now()
+        let m_opt: Option<cw_core.FilterMatch> = cw_core.match_line(filter, line)
+        let t1: u64 = std.sys.Clock.now()
+        let dt: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        total_ns = total_ns + dt
+        cw_core.Engine.record_line_stats(mut engine, dt)
+
+        match m_opt {
+            .Some(m) => {
+                matched_lines = matched_lines + 1u64
+                push_unique_str(mut unique_ips, cw_core.ip_text(m.ip))
+                let actions: Vec<cw_core.EngineAction> = cw_core.Engine.record_failure(
+                    mut engine,
+                    jail.name,
+                    m.ip,
+                    m.rule_name,
+                    now_s,
+                )
+                for a in 0u64..actions.len() {
+                    match actions[a] {
+                        cw_core.EngineAction.Ban { record } => {
+                            push_unique_str(mut banned_ips, cw_core.cidr_text(record.target))
+                        },
+                        cw_core.EngineAction.SubnetBan { record, trigger_count: _ } => {
+                            push_unique_str(mut escalated_subnets, cw_core.cidr_text(record.target))
+                        },
+                        cw_core.EngineAction.Ignored { jail: _, ip: _, reason: _ } => {
+                            ignored_hits = ignored_hits + 1u64
+                        },
+                        cw_core.EngineAction.Unban { jail: _, target: _, is_subnet: _, reason: _ } => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+
+    let line_count: u64 = lines.len()
+    let avg_ns: u64 = if line_count > 0u64 { total_ns / line_count } else { 0u64 }
+    out_line("jail: ${jail.name}")
+    out_line("log_path: ${log_path}")
+    out_line("lines_total: ${line_count}")
+    out_line("matched_lines: ${matched_lines}")
+    out_line("unique_offending_ips: ${unique_ips.len()}")
+    out_line("would_ban_ips: ${banned_ips.len()}")
+    out_line("escalated_subnets: ${escalated_subnets.len()}")
+    out_line("ignored_hits: ${ignored_hits}")
+    out_line("total_parse_ns: ${total_ns}")
+    out_line("avg_parse_ns: ${avg_ns}")
+    0u8
+}
+
+priv fn make_repeated_line(prefix: str, repeat_len: u64, suffix: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len + repeat_len + suffix.len)
+    buf.push_str(prefix)
+    for _i in 0u64..repeat_len {
+        buf.push_byte(97u8)
+    }
+    buf.push_str(suffix)
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+/// Run a live linear-time ReDoS resistance and IP-spoofing benchmark across escalating
+/// pathological usernames (1 KB, 8 KB, 32 KB, 64 KB) and crafted injection lines.
+pub fn run_bench_redos() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let jail: cw_core.JailConfig = cw_core.preset_sshd_jail()
+    let filter: cw_core.CompiledFilter = match cw_core.compile_filter_for_jail(jail) {
+        .Ok(f) => f,
+        .Err(msg) => {
+            err_line("[clotwall] error: failed to compile sshd preset filter: ${msg}")
+            return 1u8
+        },
+    }
+
+    let sizes: [u64; 4] = [1024u64, 8192u64, 32768u64, 65536u64]
+    let iters: u64 = 10u64
+    let all_ok: bool = true
+
+    out_line("clotwall ReDoS linear-time & anti-spoofing benchmark")
+    out_line("size_bytes | total_bytes | elapsed_ns | throughput_mb_s | match_ok")
+    for s_idx in 0u64..4u64 {
+        let sz: u64 = sizes[s_idx]
+        let attack_match: str = make_repeated_line("Invalid user ", sz, " from 198.51.100.42 port 22 ssh2")
+        let attack_miss: str = make_repeated_line("Invalid user ", sz, " from not_an_ip port 22 ssh2")
+        let total_bytes: u64 = (attack_match.len + attack_miss.len) * iters
+        let t0: u64 = std.sys.Clock.now()
+        let match_ok: bool = true
+        for _it in 0u64..iters {
+            match cw_core.match_line(filter, attack_match) {
+                .Some(m) => {
+                    if cw_core.ip_text(m.ip) != "198.51.100.42" {
+                        match_ok = false
+                    }
+                },
+                .None => {
+                    match_ok = false
+                },
+            }
+            match cw_core.match_line(filter, attack_miss) {
+                .Some(_) => {
+                    match_ok = false
+                },
+                .None => (),
+            }
+        }
+        let t1: u64 = std.sys.Clock.now()
+        let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 1u64 }
+        let safe_ns: u64 = if elapsed_ns == 0u64 { 1u64 } else { elapsed_ns }
+        // bytes / ns * 1000 ~= MB/s (10^9 ns/s / 10^6 B/MB)
+        let mb_s: u64 = (total_bytes * 1000u64) / safe_ns
+        if !match_ok {
+            all_ok = false
+        }
+        out_line("${sz} | ${total_bytes} | ${elapsed_ns} | ${mb_s} | ${match_ok}")
+    }
+
+    // IP-injection spoofing resistance checks.
+    let spoof_lines: [str; 3] = [
+        "Failed password for invalid user 192.0.2.1 from 203.0.113.9 port 2222 ssh2",
+        "Failed password for root from 203.0.113.9 port 2222 ssh2 [FAKE 127.0.0.1]",
+        "Invalid user admin@10.0.0.1 from 203.0.113.9 port 51234",
+    ]
+    let spoof_ok: bool = true
+    for i in 0u64..3u64 {
+        match cw_core.match_line(filter, spoof_lines[i]) {
+            .Some(m) => {
+                let got: str = cw_core.ip_text(m.ip)
+                if got != "203.0.113.9" {
+                    err_line("[clotwall] SPOOF FAIL line=${i} expected=203.0.113.9 got=${got}")
+                    spoof_ok = false
+                }
+            },
+            .None => {
+                err_line("[clotwall] SPOOF FAIL line=${i} did not match")
+                spoof_ok = false
+            },
+        }
+    }
+    if !spoof_ok {
+        all_ok = false
+    }
+
+    out_line("spoof_checks_ok: ${spoof_ok}")
+    if all_ok {
+        out_line("RESULT: PASS")
+        0u8
+    } else {
+        out_line("RESULT: FAIL")
+        1u8
+    }
+}
+
+test "cw_daemon_parse_ssh_env_ipv4_and_ipv6" {
+    let .Some(v4) = parse_ssh_env_cidr("198.51.100.23 54321 192.0.2.10 22") else {
+        std.test.fail_msg("expected IPv4 CIDR from SSH_CONNECTION")
+        return
+    }
+    std.test.assert_msg(v4.prefix == 32u8, "IPv4 SSH client prefix should be /32")
+    std.test.assert_msg(cw_core.ip_text(v4.addr) == "198.51.100.23", "IPv4 address mismatch")
+
+    let .Some(v6) = parse_ssh_env_cidr("  2001:db8::42 51234 22") else {
+        std.test.fail_msg("expected IPv6 CIDR from SSH_CLIENT")
+        return
+    }
+    std.test.assert_msg(v6.prefix == 128u8, "IPv6 SSH client prefix should be /128")
+    std.test.assert_msg(cw_core.ip_text(v6.addr) == "2001:db8::42", "IPv6 address mismatch")
+
+    std.test.assert_msg(parse_ssh_env_cidr("") is Option.None, "empty SSH env returns None")
+    std.test.assert_msg(parse_ssh_env_cidr("   ") is Option.None, "whitespace SSH env returns None")
+    std.test.assert_msg(parse_ssh_env_cidr("not-an-ip 1234 22") is Option.None, "invalid token returns None")
+}
+
+test "cw_daemon_config_path_helpers" {
+    std.test.assert_msg(has_ini_suffix("sshd.conf"), ".conf accepted")
+    std.test.assert_msg(has_ini_suffix("99-local.local"), ".local accepted")
+    std.test.assert_msg(!has_ini_suffix("README.md"), ".md rejected")
+    std.test.assert_msg(join_dir_entry("/etc/fail2ban/jail.d", "sshd.conf") == "/etc/fail2ban/jail.d/sshd.conf", "join without slash")
+    std.test.assert_msg(join_dir_entry("/etc/fail2ban/jail.d/", "sshd.conf") == "/etc/fail2ban/jail.d/sshd.conf", "join with slash")
+
+    let names: Vec<str> = ["z.local", "a.conf", "m.conf"]
+    sort_names(mut names)
+    std.test.assert_msg(names[0] == "a.conf" && names[1] == "m.conf" && names[2] == "z.local", "names sorted ascending")
+}

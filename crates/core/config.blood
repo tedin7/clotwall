@@ -1,0 +1,1352 @@
+/// Configuration parsing, fail2ban drop-in import, native TOML loading, and validation.
+namespace cw_core;
+
+priv const MAX_BANTIME_CAP_S: u64 = 315360000u64;
+priv const U32_MAX_U64: u64 = 4294967295u64;
+
+priv struct IniEntry {
+    key: str,
+    value: str,
+}
+
+priv struct IniSection {
+    name: str,
+    entries: Vec<IniEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// Low-level ASCII & cloning helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = bs.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(bs[i]))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn split_lines_crlf(text: str) -> Vec<str> {
+    let bs: Vec<u8> = std.bytes.of_str(text)
+    let n: u64 = bs.len()
+    let lines: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == '\n' {
+            let end: u64 = if i > start && bs[i - 1u64] == '\r' { i - 1u64 } else { i }
+            lines.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let end: u64 = if n > start && bs[n - 1u64] == '\r' { n - 1u64 } else { n }
+        lines.push(text[start..end].clone())
+    }
+    lines
+}
+
+priv fn find_byte_at(bs: Vec<u8>, needle: u8) -> Option<u64> {
+    let n: u64 = bs.len()
+    for i in 0..n {
+        if bs[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn slice_trimmed_str(bs: Vec<u8>, from: u64, to: u64) -> str {
+    let a: u64 = from
+    let b: u64 = to
+    while a < b && is_ascii_ws(bs[a]) { a += 1u64 }
+    while b > a && is_ascii_ws(bs[b - 1u64]) { b -= 1u64 }
+    if a >= b { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b {
+        out.push_byte(bs[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn split_tokens(raw: str, split_comma: bool) -> Vec<str> {
+    let bs: Vec<u8> = std.bytes.of_str(raw)
+    let n: u64 = bs.len()
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (is_ascii_ws(bs[i]) || (split_comma && bs[i] == ',')) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && !is_ascii_ws(bs[i]) && !(split_comma && bs[i] == ',') {
+            i += 1u64
+        }
+        if i > start {
+            out.push(raw[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn push_unique_str(mut list: Vec<str>, item: str) {
+    let n: u64 = list.len()
+    for i in 0..n {
+        if list[i] == item { return }
+    }
+    list.push(item.clone())
+}
+
+priv fn push_unique_cidr(mut list: Vec<Cidr>, c: Cidr) {
+    let n: u64 = list.len()
+    for i in 0..n {
+        if list[i] == c { return }
+    }
+    list.push(c)
+}
+
+priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let n: u64 = src.len()
+    let dst: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        dst.push(src[i].clone())
+    }
+    dst
+}
+
+priv fn clone_cidr_vec(src: Vec<Cidr>) -> Vec<Cidr> {
+    let n: u64 = src.len()
+    let dst: Vec<Cidr> = Vec.with_capacity(n)
+    for i in 0..n {
+        dst.push(src[i])
+    }
+    dst
+}
+
+priv fn clone_jail(j: JailConfig) -> JailConfig {
+    JailConfig {
+        name: j.name.clone(),
+        enabled: j.enabled,
+        filter: j.filter.clone(),
+        custom_patterns: clone_str_vec(j.custom_patterns),
+        source: j.source,
+        journal_units: clone_str_vec(j.journal_units),
+        journal_comms: clone_str_vec(j.journal_comms),
+        logpath: j.logpath.clone(),
+        ports: clone_str_vec(j.ports),
+        protocol: j.protocol.clone(),
+        maxretry: j.maxretry,
+        findtime_s: j.findtime_s,
+        bantime_s: j.bantime_s,
+        bantime_increment: j.bantime_increment,
+        bantime_factor: j.bantime_factor,
+        bantime_maxtime_s: j.bantime_maxtime_s,
+        subnet_escalation: j.subnet_escalation,
+        subnet_threshold: j.subnet_threshold,
+        subnet_window_s: j.subnet_window_s,
+        subnet_bantime_s: j.subnet_bantime_s,
+        ignore_cidrs: clone_cidr_vec(j.ignore_cidrs),
+    }
+}
+
+priv fn find_jail_index(jails: Vec<JailConfig>, name: str) -> Option<u64> {
+    let n: u64 = jails.len()
+    for i in 0..n {
+        if jails[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn replace_jail_at(mut jails: Vec<JailConfig>, idx: u64, move updated: JailConfig) {
+    if idx >= jails.len() {
+        jails.push(move updated)
+        return
+    }
+    let after: u64 = jails.len() - idx - 1u64
+    let tail: Vec<JailConfig> = Vec.with_capacity(after)
+    for _ in 0..after {
+        try {
+            let p: JailConfig = jails.pop()?
+            tail.push(move p)
+        } catch {
+            NotFound { .. } => ()
+        }
+    }
+    try {
+        let _ = jails.pop()?
+    } catch {
+        NotFound { .. } => ()
+    }
+    jails.push(move updated)
+    for _ in 0..after {
+        try {
+            let p: JailConfig = tail.pop()?
+            jails.push(move p)
+        } catch {
+            NotFound { .. } => ()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Duration, scalar, port, and ignoreip parsers
+// ---------------------------------------------------------------------------
+
+priv fn unit_multiplier_s(unit: str) -> Option<u64> {
+    if unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds" {
+        return .Some(1u64)
+    }
+    if unit == "m" || unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes" {
+        return .Some(60u64)
+    }
+    if unit == "h" || unit == "hour" || unit == "hours" {
+        return .Some(3600u64)
+    }
+    if unit == "d" || unit == "day" || unit == "days" {
+        return .Some(86400u64)
+    }
+    if unit == "w" || unit == "week" || unit == "weeks" {
+        return .Some(604800u64)
+    }
+    .None
+}
+
+/// Parse a fail2ban / clotwall duration string into seconds.
+///
+/// Supports `-1` (capped to 10 years = `315360000`), bare integer seconds (`"600"`),
+/// and single or compound suffixes `s`/`sec`, `m`/`min`, `h`/`hour`, `d`/`day`, `w`/`week`
+/// (e.g. `"10m"`, `"1h"`, `"1d"`, `"1w"`, `"2h30m"`, `"2h 30m"`).
+pub fn parse_duration_s(raw: str) -> Option<u64> {
+    let s: str = raw.trim()
+    if s.is_empty() { return .None }
+    if s == "-1" { return .Some(MAX_BANTIME_CAP_S) }
+
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    let total: u64 = 0u64
+    let saw_part: bool = false
+
+    while i < n {
+        while i < n && is_ascii_ws(bs[i]) { i += 1u64 }
+        if i >= n { break }
+
+        let num_start: u64 = i
+        let num: u64 = 0u64
+        while i < n && is_ascii_digit(bs[i]) {
+            let d: u64 = (bs[i] - '0').to_u64()
+            if num > (std.u64.MAX - d) / 10u64 { return .None }
+            num = num * 10u64 + d
+            i += 1u64
+        }
+        if i == num_start { return .None }
+
+        while i < n && is_ascii_ws(bs[i]) { i += 1u64 }
+
+        let unit_start: u64 = i
+        while i < n && is_ascii_alpha(bs[i]) {
+            i += 1u64
+        }
+        let mult: u64 = 1u64
+        if i > unit_start {
+            let unit: str = ascii_lower(s[unit_start..i].clone())
+            let .Some(m) = unit_multiplier_s(unit) else { return .None }
+            mult = m
+        } else {
+            while i < n && is_ascii_ws(bs[i]) { i += 1u64 }
+            if i < n { return .None }
+        }
+
+        if num > std.u64.MAX / mult { return .None }
+        let part: u64 = num * mult
+        if total > std.u64.MAX - part { return .None }
+        total += part
+        saw_part = true
+    }
+
+    if saw_part { .Some(total) } else { .None }
+}
+
+priv fn parse_bool_ini(raw: str) -> Option<bool> {
+    let low: str = ascii_lower(raw.trim())
+    if low == "true" || low == "yes" || low == "1" || low == "on" {
+        return .Some(true)
+    }
+    if low == "false" || low == "no" || low == "0" || low == "off" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn parse_u32_str(raw: str) -> Option<u32> {
+    let s: str = raw.trim()
+    if s.is_empty() { return .None }
+    let v: u64 = std.num.parse_u64(s) ?? return .None
+    if v > U32_MAX_U64 { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn parse_factor_str(raw: str) -> Option<u32> {
+    let s: str = raw.trim()
+    if s.is_empty() { return .None }
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    if find_byte_at(bs, '.') is .Some(dot) {
+        if dot == 0u64 { return .None }
+        // Accept integer-valued floats like "2.0" cleanly.
+        for i in (dot + 1u64)..bs.len() {
+            if !is_ascii_digit(bs[i]) { return .None }
+        }
+        return parse_u32_str(s[0..dot].clone())
+    }
+    parse_u32_str(s)
+}
+
+priv fn is_digits_only(s: str) -> bool {
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = bs.len()
+    if n == 0u64 { return false }
+    for i in 0..n {
+        if !is_ascii_digit(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn canonicalize_port_range(s: str) -> str {
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    if find_byte_at(bs, ':') is .Some(col) {
+        let out: str = s[0..col].clone()
+        out.push("-")
+        out.push(s[col + 1u64..bs.len()].clone())
+        return out
+    }
+    s.clone()
+}
+
+priv fn is_port_range(s: str) -> bool {
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    if find_byte_at(bs, ':') is .Some(col) {
+        if col == 0u64 || col + 1u64 >= bs.len() { return false }
+        return is_digits_only(s[0..col].clone()) && is_digits_only(s[col + 1u64..bs.len()].clone())
+    }
+    if find_byte_at(bs, '-') is .Some(dash) {
+        if dash == 0u64 || dash + 1u64 >= bs.len() { return false }
+        return is_digits_only(s[0..dash].clone()) && is_digits_only(s[dash + 1u64..bs.len()].clone())
+    }
+    false
+}
+
+priv fn map_service_port(tok: str) -> Option<str> {
+    let low: str = ascii_lower(tok.trim())
+    if low.is_empty() || low.contains("%(") { return .None }
+    if low == "all" { return .Some("all") }
+    if low == "ssh" { return .Some("22") }
+    if low == "http" { return .Some("80") }
+    if low == "https" { return .Some("443") }
+    if low == "smtp" { return .Some("25") }
+    if low == "submission" { return .Some("587") }
+    if low == "imap" { return .Some("143") }
+    if low == "imaps" { return .Some("993") }
+    if low == "pop3" { return .Some("110") }
+    if low == "pop3s" { return .Some("995") }
+    if is_digits_only(low) { return .Some(low) }
+    if is_port_range(low) { return .Some(canonicalize_port_range(low)) }
+    .None
+}
+
+priv fn parse_ports_ini(raw: str) -> Vec<str> {
+    let tokens: Vec<str> = split_tokens(raw, true)
+    let out: Vec<str> = Vec.new()
+    for i in 0..tokens.len() {
+        if map_service_port(tokens[i]) is .Some(p) {
+            push_unique_str(mut out, p)
+        }
+    }
+    out
+}
+
+priv fn append_ignore_tokens(mut list: Vec<Cidr>, raw: str) {
+    let tokens: Vec<str> = split_tokens(raw, true)
+    for i in 0..tokens.len() {
+        let tok: str = tokens[i].trim()
+        if tok.is_empty() || tok.contains("%(") { continue }
+        let low: str = ascii_lower(tok)
+        if low == "localhost" {
+            if parse_cidr("127.0.0.0/8") is .Some(v4) { push_unique_cidr(mut list, v4) }
+            if parse_cidr("::1/128") is .Some(v6) { push_unique_cidr(mut list, v6) }
+        } else if parse_cidr(tok) is .Some(c) {
+            push_unique_cidr(mut list, c)
+        }
+    }
+}
+
+priv fn parse_journalmatch(mut jail: JailConfig, raw: str) {
+    let tokens: Vec<str> = split_tokens(raw, false)
+    for i in 0..tokens.len() {
+        let tok: str = tokens[i].trim()
+        if tok == "+" || tok.is_empty() { continue }
+        if tok.starts_with("_SYSTEMD_UNIT=") {
+            let unit: str = tok[14..tok.len()].trim()
+            if !unit.is_empty() {
+                push_unique_str(mut jail.journal_units, unit)
+            }
+        } else if tok.starts_with("_COMM=") {
+            let comm: str = tok[6..tok.len()].trim()
+            if !comm.is_empty() {
+                push_unique_str(mut jail.journal_comms, comm)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in presets
+// ---------------------------------------------------------------------------
+
+/// Ready-to-use `sshd` jail preset covering both Debian 13 (`ssh.service` + `sshd-session`)
+/// and Ubuntu (`sshd.service` + `sshd`).
+pub fn preset_sshd_jail() -> JailConfig {
+    let units: Vec<str> = Vec.with_capacity(2u64)
+    units.push("ssh.service")
+    units.push("sshd.service")
+
+    let comms: Vec<str> = Vec.with_capacity(2u64)
+    comms.push("sshd")
+    comms.push("sshd-session")
+
+    let ports: Vec<str> = Vec.with_capacity(1u64)
+    ports.push("22")
+
+    JailConfig {
+        name: "sshd",
+        enabled: true,
+        filter: "sshd",
+        custom_patterns: Vec.new(),
+        source: SourceKind.Journald,
+        journal_units: move units,
+        journal_comms: move comms,
+        logpath: "",
+        ports: move ports,
+        protocol: "tcp",
+        maxretry: 5u32,
+        findtime_s: 600u64,
+        bantime_s: 3600u64,
+        bantime_increment: true,
+        bantime_factor: 2u32,
+        bantime_maxtime_s: 604800u64,
+        subnet_escalation: true,
+        subnet_threshold: 3u32,
+        subnet_window_s: 3600u64,
+        subnet_bantime_s: 7200u64,
+        ignore_cidrs: Vec.new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fail2ban INI drop-in parser
+// ---------------------------------------------------------------------------
+
+priv fn strip_inline_comment(line: str) -> str {
+    let bs: Vec<u8> = std.bytes.of_str(line)
+    let n: u64 = bs.len()
+    for i in 0..n {
+        if (bs[i] == '#' || bs[i] == ';') && (i == 0u64 || bs[i - 1u64] == ' ' || bs[i - 1u64] == '\t') {
+            return line[0..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn find_section_index(sections: Vec<IniSection>, name: str) -> Option<u64> {
+    let n: u64 = sections.len()
+    for i in 0..n {
+        if sections[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn append_entry_to_section(mut sections: Vec<IniSection>, sec_idx: u64, move key: str, move value: str) {
+    let after: u64 = sections.len() - sec_idx - 1u64
+    let tail: Vec<IniSection> = Vec.with_capacity(after)
+    for _ in 0..after {
+        try {
+            let p: IniSection = sections.pop()?
+            tail.push(move p)
+        } catch {
+            NotFound { .. } => ()
+        }
+    }
+    let cur_opt: Option<IniSection> = try { .Some(sections.pop()?) } catch { NotFound { .. } => .None }
+    match move cur_opt {
+        .Some(sec) => {
+            let entries: Vec<IniEntry> = Vec.with_capacity(sec.entries.len() + 1u64)
+            for e in move sec.entries {
+                entries.push(move e)
+            }
+            entries.push(IniEntry { key: move key, value: move value })
+            sections.push(IniSection { name: sec.name.clone(), entries: move entries })
+        },
+        .None => (),
+    }
+    for _ in 0..after {
+        try {
+            let p: IniSection = tail.pop()?
+            sections.push(move p)
+        } catch {
+            NotFound { .. } => ()
+        }
+    }
+}
+
+priv fn append_continuation_to_section(mut sections: Vec<IniSection>, sec_idx: u64, cont: str) {
+    let after: u64 = sections.len() - sec_idx - 1u64
+    let tail: Vec<IniSection> = Vec.with_capacity(after)
+    for _ in 0..after {
+        try {
+            let p: IniSection = sections.pop()?
+            tail.push(move p)
+        } catch {
+            NotFound { .. } => ()
+        }
+    }
+    let cur_opt: Option<IniSection> = try { .Some(sections.pop()?) } catch { NotFound { .. } => .None }
+    match move cur_opt {
+        .Some(sec) => {
+            let elen: u64 = sec.entries.len()
+            let entries: Vec<IniEntry> = Vec.with_capacity(elen)
+            let idx: u64 = 0u64
+            for e in move sec.entries {
+                if idx + 1u64 == elen {
+                    let merged: str = e.value.clone()
+                    if !merged.is_empty() { merged.push(" ") }
+                    merged.push(cont)
+                    entries.push(IniEntry { key: e.key.clone(), value: move merged })
+                } else {
+                    entries.push(move e)
+                }
+                idx += 1u64
+            }
+            sections.push(IniSection { name: sec.name.clone(), entries: move entries })
+        },
+        .None => (),
+    }
+    for _ in 0..after {
+        try {
+            let p: IniSection = tail.pop()?
+            sections.push(move p)
+        } catch {
+            NotFound { .. } => ()
+        }
+    }
+}
+
+priv fn parse_ini_sections(text: str) -> Vec<IniSection> {
+    let lines: Vec<str> = split_lines_crlf(text)
+    let sections: Vec<IniSection> = Vec.new()
+    let cur_sec: Option<u64> = .None
+    let has_last_key: bool = false
+
+    for li in 0..lines.len() {
+        let raw_line: str = lines[li].clone()
+        let trimmed_raw: str = raw_line.trim()
+        if trimmed_raw.is_empty() {
+            has_last_key = false
+            continue
+        }
+        let first_b: u8 = trimmed_raw.byte(0u64)
+        if first_b == '#' || first_b == ';' {
+            continue
+        }
+
+        let is_indented: bool = raw_line.byte(0u64) == ' ' || raw_line.byte(0u64) == '\t'
+        let cleaned: str = strip_inline_comment(raw_line)
+        let trimmed: str = cleaned.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+
+        if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2u64 {
+            let name: str = trimmed[1..trimmed.len() - 1u64].trim()
+            if !name.is_empty() {
+                if find_section_index(sections, name) is .Some(idx) {
+                    cur_sec = .Some(idx)
+                } else {
+                    let idx: u64 = sections.len()
+                    sections.push(IniSection { name: move name, entries: Vec.new() })
+                    cur_sec = .Some(idx)
+                }
+            }
+            has_last_key = false
+            continue
+        }
+
+        if is_indented && has_last_key {
+            if cur_sec is .Some(sec_idx) {
+                append_continuation_to_section(mut sections, sec_idx, trimmed)
+                continue
+            }
+        }
+
+        let cbs: Vec<u8> = std.bytes.of_str(trimmed)
+        if find_byte_at(cbs, '=') is .Some(eq) {
+            let key: str = ascii_lower(slice_trimmed_str(cbs, 0u64, eq))
+            let val: str = slice_trimmed_str(cbs, eq + 1u64, cbs.len())
+            if !key.is_empty() {
+                if cur_sec is .Some(sec_idx) {
+                    append_entry_to_section(mut sections, sec_idx, move key, move val)
+                    has_last_key = true
+                }
+            }
+        }
+    }
+
+    sections
+}
+
+priv fn apply_banaction(mut cfg: GlobalConfig, val: str) {
+    let low: str = ascii_lower(val.trim())
+    if low.starts_with("nftables") {
+        cfg.firewall = FirewallKind.Nftables
+    } else if low.starts_with("iptables") {
+        cfg.firewall = FirewallKind.Iptables
+    }
+}
+
+priv fn apply_ini_key_to_jail(mut jail: JailConfig, key: str, val: str, is_default: bool) {
+    if key == "enabled" {
+        if parse_bool_ini(val) is .Some(b) { jail.enabled = b }
+    } else if key == "maxretry" {
+        if parse_u32_str(val) is .Some(v) { jail.maxretry = v }
+    } else if key == "findtime" {
+        if parse_duration_s(val) is .Some(v) { jail.findtime_s = v }
+    } else if key == "bantime" {
+        if parse_duration_s(val) is .Some(v) { jail.bantime_s = v }
+    } else if key == "bantime.increment" {
+        if parse_bool_ini(val) is .Some(b) { jail.bantime_increment = b }
+    } else if key == "bantime.factor" {
+        if parse_factor_str(val) is .Some(v) { jail.bantime_factor = v }
+    } else if key == "bantime.maxtime" {
+        if parse_duration_s(val) is .Some(v) { jail.bantime_maxtime_s = v }
+    } else if key == "ignoreip" {
+        if !is_default {
+            append_ignore_tokens(mut jail.ignore_cidrs, val)
+        }
+    } else if key == "port" {
+        let ports: Vec<str> = parse_ports_ini(val)
+        if ports.len() > 0u64 {
+            jail.ports = move ports
+        }
+    } else if key == "protocol" {
+        let proto: str = ascii_lower(val.trim())
+        if !proto.is_empty() && !proto.contains("%(") {
+            jail.protocol = move proto
+        }
+    } else if key == "filter" {
+        let flt: str = val.trim()
+        if !flt.is_empty() && !flt.contains("%(") {
+            jail.filter = move flt
+        }
+    } else if key == "logpath" {
+        let lp: str = val.trim()
+        if !lp.is_empty() && !lp.contains("%(") {
+            jail.logpath = move lp
+        }
+    } else if key == "journalmatch" {
+        parse_journalmatch(mut jail, val)
+    }
+}
+
+priv fn apply_ini_backend_to_jail(mut jail: JailConfig, val: str) {
+    let low: str = ascii_lower(val.trim())
+    if low.starts_with("systemd") {
+        jail.source = SourceKind.Journald
+    } else if low == "auto" || low == "pyinotify" || low == "polling" || low == "gamin" {
+        jail.source = if jail.logpath.is_empty() { SourceKind.Journald } else { SourceKind.File }
+    }
+}
+
+priv fn apply_ini_entries_to_jail(mut cfg: GlobalConfig, mut jail: JailConfig, entries: Vec<IniEntry>, is_default: bool) {
+    let n: u64 = entries.len()
+    for i in 0..n {
+        let k: str = entries[i].key.clone()
+        let v: str = entries[i].value.clone()
+        if k == "banaction" {
+            apply_banaction(mut cfg, v)
+        } else if k != "backend" {
+            apply_ini_key_to_jail(mut jail, k, v, is_default)
+        }
+    }
+    // Resolve `backend` after `logpath` so ordering within a section cannot invert File vs Journald.
+    for i in 0..n {
+        if entries[i].key == "backend" {
+            apply_ini_backend_to_jail(mut jail, entries[i].value.clone())
+        }
+    }
+}
+
+/// Apply fail2ban INI configuration (`/etc/fail2ban/jail.local` or `/etc/fail2ban/jail.d/*.conf`)
+/// on top of `cfg`.
+pub fn apply_fail2ban_ini(mut cfg: GlobalConfig, text: str) {
+    let sections: Vec<IniSection> = parse_ini_sections(text)
+    let default_entries: Vec<IniEntry> = Vec.new()
+
+    for i in 0..sections.len() {
+        if sections[i].name == "DEFAULT" {
+            for j in 0..sections[i].entries.len() {
+                let k: str = sections[i].entries[j].key.clone()
+                let v: str = sections[i].entries[j].value.clone()
+                if k == "ignoreip" {
+                    append_ignore_tokens(mut cfg.ignore_cidrs, v)
+                } else if k == "banaction" {
+                    apply_banaction(mut cfg, v)
+                } else {
+                    default_entries.push(IniEntry { key: move k, value: move v })
+                }
+            }
+        }
+    }
+
+    for i in 0..sections.len() {
+        let name: str = sections[i].name.clone()
+        if name == "DEFAULT" || ascii_lower(name) == "includes" { continue }
+
+        let existing_idx: Option<u64> = find_jail_index(cfg.jails, name)
+        let jail: JailConfig = if existing_idx is .Some(idx) {
+            clone_jail(cfg.jails[idx])
+        } else {
+            let base: JailConfig = if name == "sshd" { preset_sshd_jail() } else { default_jail_config(name.clone()) }
+            apply_ini_entries_to_jail(mut cfg, mut base, default_entries, true)
+            move base
+        }
+
+        apply_ini_entries_to_jail(mut cfg, mut jail, sections[i].entries, false)
+
+        if existing_idx is .Some(idx) {
+            replace_jail_at(mut cfg.jails, idx, move jail)
+        } else {
+            cfg.jails.push(move jail)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native clotwall.toml parser
+// ---------------------------------------------------------------------------
+
+priv fn toml_duration_s(v: toml.Value) -> Option<u64> {
+    if v is toml.Value.Str { v: s } {
+        return parse_duration_s(s.clone())
+    }
+    if v is toml.Value.Int { v: n } {
+        if n == -1i64 { return .Some(MAX_BANTIME_CAP_S) }
+        if n >= 0i64 { return .Some(n.to_u64()) }
+        return .None
+    }
+    .None
+}
+
+priv fn toml_get_duration_alias(tbl: toml.Value, key: str, alt_key: str) -> Option<u64> {
+    if tbl.get(key) is .Some(raw_v) {
+        return toml_duration_s(raw_v)
+    }
+    if tbl.get(alt_key) is .Some(raw_v) {
+        return toml_duration_s(raw_v)
+    }
+    .None
+}
+
+priv fn toml_str_vec(items: Vec<toml.Value>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        if items[i] is toml.Value.Str { v: s } {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn toml_ports_vec(items: Vec<toml.Value>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        if items[i] is toml.Value.Str { v: s } {
+            let trimmed: str = s.trim()
+            if !trimmed.is_empty() {
+                if map_service_port(trimmed) is .Some(p) {
+                    push_unique_str(mut out, p)
+                } else {
+                    push_unique_str(mut out, trimmed)
+                }
+            }
+        } else if items[i] is toml.Value.Int { v: n } {
+            if n >= 0i64 {
+                let ps: str = ""
+                ps.push_u64(n.to_u64())
+                push_unique_str(mut out, ps)
+            } else {
+                push_unique_str(mut out, "-1")
+            }
+        }
+    }
+    out
+}
+
+priv fn apply_toml_ignore_key(mut list: Vec<Cidr>, tbl: toml.Value, key: str) {
+    if tbl.get(key) is .Some(val) {
+        if val is toml.Value.Str { v: s } {
+            append_ignore_tokens(mut list, s.clone())
+        } else if val is toml.Value.Array { items } {
+            for i in 0..items.len() {
+                if items[i] is toml.Value.Str { v: s } {
+                    append_ignore_tokens(mut list, s.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_toml_ignoreip(mut list: Vec<Cidr>, tbl: toml.Value) {
+    apply_toml_ignore_key(mut list, tbl, "ignoreip")
+    apply_toml_ignore_key(mut list, tbl, "ignore_cidrs")
+}
+
+priv fn apply_toml_global_table(mut cfg: GlobalConfig, tbl: toml.Value) {
+    if tbl.get_str("db_path") is .Some(v) { cfg.db_path = v.clone() }
+    if tbl.get_str("firewall") is .Some(v) {
+        let low: str = ascii_lower(v.trim())
+        if low == "nftables" { cfg.firewall = FirewallKind.Nftables }
+        else if low == "iptables" { cfg.firewall = FirewallKind.Iptables }
+        else if low == "dryrun" || low == "dry-run" || low == "dry_run" { cfg.firewall = FirewallKind.DryRun }
+    }
+    if tbl.get_str("nft_table") is .Some(v) { cfg.nft_table = v.clone() }
+    if tbl.get_bool("nft_reject") is .Some(v) { cfg.nft_reject = v }
+    if tbl.get_str("metrics_addr") is .Some(v) { cfg.metrics_addr = v.clone() }
+    if tbl.get_bool("metrics_enabled") is .Some(v) { cfg.metrics_enabled = v }
+    if tbl.get_str("webhook_url") is .Some(v) { cfg.webhook_url = v.clone() }
+    if toml_get_duration_alias(tbl, "webhook_min_interval", "webhook_min_interval_s") is .Some(s) {
+        cfg.webhook_min_interval_s = s
+    }
+    if tbl.get_bool("protect_tailscale") is .Some(v) { cfg.protect_tailscale = v }
+    if tbl.get_bool("protect_ssh_client") is .Some(v) { cfg.protect_ssh_client = v }
+    if tbl.get_bool("multi_jail_escalation") is .Some(v) { cfg.multi_jail_escalation = v }
+    if tbl.get_int("max_tracked_ips") is .Some(v) {
+        if v >= 0i64 { cfg.max_tracked_ips = v.to_u64() }
+    }
+    if tbl.get_bool("shadow_mode") is .Some(v) { cfg.shadow_mode = v }
+    apply_toml_ignoreip(mut cfg.ignore_cidrs, tbl)
+}
+
+priv fn apply_toml_jail_table(mut jail: JailConfig, tbl: toml.Value) {
+    if tbl.get_bool("enabled") is .Some(v) { jail.enabled = v }
+    if tbl.get_str("filter") is .Some(v) { jail.filter = v.clone() }
+    if tbl.get_array("custom_patterns") is .Some(items) {
+        jail.custom_patterns = toml_str_vec(items)
+    }
+    if tbl.get_str("source") is .Some(v) {
+        let low: str = ascii_lower(v.trim())
+        if low == "journald" { jail.source = SourceKind.Journald }
+        else if low == "file" { jail.source = SourceKind.File }
+    }
+    if tbl.get_array("journal_units") is .Some(items) {
+        jail.journal_units = toml_str_vec(items)
+    }
+    if tbl.get_array("journal_comms") is .Some(items) {
+        jail.journal_comms = toml_str_vec(items)
+    }
+    if tbl.get_str("logpath") is .Some(v) { jail.logpath = v.clone() }
+    if tbl.get_array("ports") is .Some(items) {
+        jail.ports = toml_ports_vec(items)
+    }
+    if tbl.get_str("protocol") is .Some(v) { jail.protocol = ascii_lower(v.trim()) }
+    if tbl.get_int("maxretry") is .Some(v) {
+        if v >= 0i64 && v.to_u64() <= U32_MAX_U64 { jail.maxretry = v.to_u64().to_u32() }
+    }
+    if toml_get_duration_alias(tbl, "findtime", "findtime_s") is .Some(s) {
+        jail.findtime_s = s
+    }
+    if toml_get_duration_alias(tbl, "bantime", "bantime_s") is .Some(s) {
+        jail.bantime_s = s
+    }
+    if tbl.get_bool("bantime_increment") is .Some(v) { jail.bantime_increment = v }
+    if tbl.get_int("bantime_factor") is .Some(v) {
+        if v >= 0i64 && v.to_u64() <= U32_MAX_U64 { jail.bantime_factor = v.to_u64().to_u32() }
+    }
+    if toml_get_duration_alias(tbl, "bantime_maxtime", "bantime_maxtime_s") is .Some(s) {
+        jail.bantime_maxtime_s = s
+    }
+    if tbl.get_bool("subnet_escalation") is .Some(v) { jail.subnet_escalation = v }
+    if tbl.get_int("subnet_threshold") is .Some(v) {
+        if v >= 0i64 && v.to_u64() <= U32_MAX_U64 { jail.subnet_threshold = v.to_u64().to_u32() }
+    }
+    if toml_get_duration_alias(tbl, "subnet_window", "subnet_window_s") is .Some(s) {
+        jail.subnet_window_s = s
+    }
+    if toml_get_duration_alias(tbl, "subnet_bantime", "subnet_bantime_s") is .Some(s) {
+        jail.subnet_bantime_s = s
+    }
+    apply_toml_ignoreip(mut jail.ignore_cidrs, tbl)
+}
+
+/// Apply native `clotwall.toml` configuration on top of `cfg`.
+///
+/// Returns `Result.Ok(true)` on success or `Result.Err(msg)` if TOML parsing fails.
+pub fn apply_clotwall_toml(mut cfg: GlobalConfig, text: str) -> Result<bool, str> {
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, msg, .. } => {
+            return .Err("TOML parse error at line $line: $msg")
+        }
+    }
+
+    // Allow global keys either at top-level or inside [global] (with [global] overriding top-level).
+    apply_toml_global_table(mut cfg, doc.clone())
+    if doc.get_table("global") is .Some(gtbl) {
+        apply_toml_global_table(mut cfg, gtbl)
+    }
+
+    if doc.get_table("jails") is .Some(jails_tbl) {
+        if jails_tbl is toml.Value.Table { entries } {
+            for i in 0..entries.len() {
+                let jname: str = entries[i].key.clone()
+                let jval: toml.Value = entries[i].value.clone()
+                if jval is toml.Value.Table { .. } {
+                    let existing_idx: Option<u64> = find_jail_index(cfg.jails, jname)
+                    let jail: JailConfig = if existing_idx is .Some(idx) {
+                        clone_jail(cfg.jails[idx])
+                    } else if jname == "sshd" {
+                        preset_sshd_jail()
+                    } else {
+                        default_jail_config(jname.clone())
+                    }
+                    apply_toml_jail_table(mut jail, jval)
+                    if existing_idx is .Some(idx) {
+                        replace_jail_at(mut cfg.jails, idx, move jail)
+                    } else {
+                        cfg.jails.push(move jail)
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Configuration validation
+// ---------------------------------------------------------------------------
+
+priv fn sanitize_alnum_lower(s: str) -> str {
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = bs.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b: u8 = ascii_lower_byte(bs[i])
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn sanitize_jail_name(s: str) -> str {
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = bs.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b: u8 = ascii_lower_byte(bs[i])
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_reserved_nft_table(raw: str) -> bool {
+    let low: str = ascii_lower(raw.trim())
+    let stripped: str = sanitize_alnum_lower(low)
+    if low == "f2b-table" || stripped == "f2btable" { return true }
+    if stripped == "filter" || stripped == "nat" || stripped == "mangle"
+        || stripped == "raw" || stripped == "inet" || stripped == "ip"
+        || stripped == "ip6" || stripped == "security" || stripped == "bridge"
+        || stripped == "arp" || stripped == "netdev"
+    {
+        return true
+    }
+    false
+}
+
+priv fn parse_port_u64(s: str) -> Option<u64> {
+    if !is_digits_only(s) { return .None }
+    let v: u64 = std.num.parse_u64(s) ?? return .None
+    if v >= 1u64 && v <= 65535u64 { .Some(v) } else { .None }
+}
+
+priv fn is_valid_port_token(raw: str) -> bool {
+    let low: str = ascii_lower(raw.trim())
+    if low == "all" { return true }
+    if parse_port_u64(low) is .Some(_) { return true }
+    let bs: Vec<u8> = std.bytes.of_str(low)
+    if find_byte_at(bs, '-') is .Some(dash) {
+        if dash == 0u64 || dash + 1u64 >= bs.len() { return false }
+        if parse_port_u64(low[0..dash].clone()) is .Some(lo) {
+            if parse_port_u64(low[dash + 1u64..bs.len()].clone()) is .Some(hi) {
+                return lo <= hi
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn validate_jail(jail: JailConfig, mut errs: Vec<str>) {
+    let label: str = if jail.name.trim().is_empty() {
+        errs.push("jail: name must not be empty")
+        "<unnamed>"
+    } else {
+        jail.name.clone()
+    }
+
+    if jail.maxretry == 0u32 {
+        errs.push("jail $label: maxretry must be greater than 0")
+    }
+    if jail.findtime_s == 0u64 {
+        errs.push("jail $label: findtime_s must be greater than 0")
+    }
+    if jail.bantime_s == 0u64 {
+        errs.push("jail $label: bantime_s must be greater than 0")
+    }
+    if jail.bantime_increment && jail.bantime_factor == 0u32 {
+        errs.push("jail $label: bantime_factor must be greater than 0 when bantime_increment is enabled")
+    }
+    if jail.bantime_increment && jail.bantime_maxtime_s > 0u64 && jail.bantime_maxtime_s < jail.bantime_s {
+        errs.push("jail $label: bantime_maxtime_s must be >= bantime_s")
+    }
+    if jail.source == SourceKind.File && jail.logpath.trim().is_empty() {
+        errs.push("jail $label: logpath must not be empty when source is file")
+    }
+    for pi in 0..jail.ports.len() {
+        let ptok: str = jail.ports[pi].clone()
+        if !is_valid_port_token(ptok) {
+            errs.push("jail $label: invalid port '$ptok'")
+        }
+    }
+    if jail.subnet_escalation {
+        if jail.subnet_threshold == 0u32 {
+            errs.push("jail $label: subnet_threshold must be greater than 0 when subnet_escalation is enabled")
+        }
+        if jail.subnet_window_s == 0u64 {
+            errs.push("jail $label: subnet_window_s must be greater than 0 when subnet_escalation is enabled")
+        }
+        if jail.subnet_bantime_s == 0u64 {
+            errs.push("jail $label: subnet_bantime_s must be greater than 0 when subnet_escalation is enabled")
+        }
+    }
+}
+
+/// Validate a merged `GlobalConfig`, returning descriptive error strings (empty when valid).
+pub fn validate_config(cfg: GlobalConfig) -> Vec<str> {
+    let errs: Vec<str> = Vec.new()
+
+    if cfg.firewall == FirewallKind.Nftables {
+        let tbl_trim: str = cfg.nft_table.trim()
+        if tbl_trim.is_empty() {
+            errs.push("global: nft_table must not be empty when firewall is nftables")
+        } else if is_reserved_nft_table(tbl_trim) {
+            errs.push("global: nft_table '$tbl_trim' is a reserved or conflicting table name")
+        }
+    }
+    if cfg.max_tracked_ips == 0u64 {
+        errs.push("global: max_tracked_ips must be greater than 0")
+    }
+    if cfg.metrics_enabled && cfg.metrics_addr.trim().is_empty() {
+        errs.push("global: metrics_addr must not be empty when metrics_enabled is true")
+    }
+
+    let seen_jails: Vec<str> = Vec.new()
+    for i in 0..cfg.jails.len() {
+        validate_jail(cfg.jails[i], mut errs)
+        if cfg.jails[i].enabled && !cfg.jails[i].name.trim().is_empty() {
+            let san: str = sanitize_jail_name(cfg.jails[i].name)
+            let dup: bool = false
+            for k in 0..seen_jails.len() {
+                if seen_jails[k] == san {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                let jname: str = cfg.jails[i].name.clone()
+                errs.push("jail $jname: duplicate sanitized jail name '$san'")
+            } else {
+                seen_jails.push(move san)
+            }
+        }
+    }
+
+    errs
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "cw_config_parse_duration_s" {
+    assert parse_duration_s("-1") == .Some(315360000u64)
+    assert parse_duration_s("  -1  ") == .Some(315360000u64)
+    assert parse_duration_s("0") == .Some(0u64)
+    assert parse_duration_s("600") == .Some(600u64)
+    assert parse_duration_s("45s") == .Some(45u64)
+    assert parse_duration_s("45sec") == .Some(45u64)
+    assert parse_duration_s("10m") == .Some(600u64)
+    assert parse_duration_s("10min") == .Some(600u64)
+    assert parse_duration_s("1h") == .Some(3600u64)
+    assert parse_duration_s("2hour") == .Some(7200u64)
+    assert parse_duration_s("1d") == .Some(86400u64)
+    assert parse_duration_s("2day") == .Some(172800u64)
+    assert parse_duration_s("1w") == .Some(604800u64)
+    assert parse_duration_s("2week") == .Some(1209600u64)
+    assert parse_duration_s("2h30m") == .Some(9000u64)
+    assert parse_duration_s("1d 2h 30m 15s") == .Some(95415u64)
+    assert parse_duration_s("1H30M") == .Some(5400u64)
+
+    assert parse_duration_s("") is .None
+    assert parse_duration_s("   ") is .None
+    assert parse_duration_s("-2") is .None
+    assert parse_duration_s("abc") is .None
+    assert parse_duration_s("10x") is .None
+    assert parse_duration_s("m") is .None
+    assert parse_duration_s("10 20") is .None
+    assert parse_duration_s("10m junk") is .None
+}
+
+test "cw_config_preset_sshd_jail" {
+    let j: JailConfig = preset_sshd_jail()
+    assert j.name == "sshd"
+    assert j.enabled
+    assert j.source == SourceKind.Journald
+    assert j.journal_units.len() == 2u64
+    assert j.journal_units[0] == "ssh.service"
+    assert j.journal_units[1] == "sshd.service"
+    assert j.journal_comms.len() == 2u64
+    assert j.journal_comms[0] == "sshd"
+    assert j.journal_comms[1] == "sshd-session"
+    assert j.ports.len() == 1u64
+    assert j.ports[0] == "22"
+    assert j.protocol == "tcp"
+    assert j.maxretry == 5u32
+    assert j.findtime_s == 600u64
+    assert j.bantime_s == 3600u64
+    assert j.bantime_increment
+    assert j.bantime_factor == 2u32
+    assert j.bantime_maxtime_s == 604800u64
+    assert j.subnet_escalation
+    assert j.subnet_threshold == 3u32
+    assert j.subnet_window_s == 3600u64
+    assert j.subnet_bantime_s == 7200u64
+}
+
+test "cw_config_apply_fail2ban_ini_multiline_and_sshd" {
+    let cfg: GlobalConfig = default_global_config()
+    let ini: str = "# fail2ban drop-in fixture\n[DEFAULT]\n; base policy\nignoreip = 127.0.0.1/8 ::1 localhost\n           192.0.2.0/24\n           198.51.100.10, 2001:db8::/32\nbantime = 2h # inline comment\nfindtime = 15m\nmaxretry = 4\nbantime.increment = yes\nbantime.factor = 3\nbantime.maxtime = 2w\nbanaction = iptables-multiport\n\n[sshd]\nenabled = true\nport = ssh,2222\nprotocol = tcp\nbackend = systemd\njournalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd-session\nmaxretry = 3\n\n[nginx-http-auth]\nenabled = true\nport = http,https,8000:8080\nbackend = auto\nlogpath = /var/log/nginx/error.log\nignoreip = 203.0.113.0/24\n"
+
+    apply_fail2ban_ini(mut cfg, ini)
+
+    assert cfg.firewall == FirewallKind.Iptables
+    // 127.0.0.1/8, ::1, 127.0.0.0/8, 192.0.2.0/24, 198.51.100.10/32, 2001:db8::/32
+    assert cfg.ignore_cidrs.len() >= 5u64
+    assert cfg.jails.len() == 2u64
+
+    assert cfg.jails[0].name == "sshd"
+    assert cfg.jails[0].enabled
+    assert cfg.jails[0].source == SourceKind.Journald
+    assert cfg.jails[0].maxretry == 3u32
+    assert cfg.jails[0].findtime_s == 900u64
+    assert cfg.jails[0].bantime_s == 7200u64
+    assert cfg.jails[0].bantime_increment
+    assert cfg.jails[0].bantime_factor == 3u32
+    assert cfg.jails[0].bantime_maxtime_s == 1209600u64
+    assert cfg.jails[0].ports.len() == 2u64
+    assert cfg.jails[0].ports[0] == "22"
+    assert cfg.jails[0].ports[1] == "2222"
+    assert cfg.jails[0].journal_units.len() == 2u64
+    assert cfg.jails[0].journal_comms.len() == 2u64
+
+    assert cfg.jails[1].name == "nginx-http-auth"
+    assert cfg.jails[1].enabled
+    assert cfg.jails[1].source == SourceKind.File
+    assert cfg.jails[1].logpath == "/var/log/nginx/error.log"
+    assert cfg.jails[1].maxretry == 4u32
+    assert cfg.jails[1].ports.len() == 3u64
+    assert cfg.jails[1].ports[0] == "80"
+    assert cfg.jails[1].ports[1] == "443"
+    assert cfg.jails[1].ports[2] == "8000-8080"
+    assert cfg.jails[1].ignore_cidrs.len() == 1u64
+
+    let errs: Vec<str> = validate_config(cfg)
+    assert errs.is_empty()
+}
+
+test "cw_config_apply_fail2ban_ini_updates_existing_jail" {
+    let cfg: GlobalConfig = default_global_config()
+    cfg.jails.push(preset_sshd_jail())
+    let patch: str = "[sshd]\nenabled = false\nmaxretry = 7\nbantime = 30m\nbanaction = nftables-multiport\n"
+    apply_fail2ban_ini(mut cfg, patch)
+
+    assert cfg.firewall == FirewallKind.Nftables
+    assert cfg.jails.len() == 1u64
+    assert !cfg.jails[0].enabled
+    assert cfg.jails[0].maxretry == 7u32
+    assert cfg.jails[0].bantime_s == 1800u64
+}
+
+test "cw_config_apply_clotwall_toml_valid_and_invalid" {
+    let cfg: GlobalConfig = default_global_config()
+    let doc: str = "[global]\ndb_path = \"/tmp/cw.db\"\nfirewall = \"dryrun\"\nnft_table = \"cw_test\"\nnft_reject = true\nmetrics_addr = \"127.0.0.1:9292\"\nmetrics_enabled = true\nwebhook_url = \"https://hooks.example.test/cw\"\nwebhook_min_interval = \"2m\"\nprotect_tailscale = false\nprotect_ssh_client = true\nmulti_jail_escalation = false\nmax_tracked_ips = 1024\nshadow_mode = true\nignoreip = [\"192.0.2.0/24\", \"2001:db8::/32\"]\n\n[jails.sshd]\nenabled = true\nports = [22, \"2222\"]\nmaxretry = 4\nfindtime = \"10m\"\nbantime = 1800\nbantime_increment = true\nbantime_factor = 2\nbantime_maxtime = \"1d\"\nsubnet_escalation = true\nsubnet_threshold = 4\nsubnet_window = \"30m\"\nsubnet_bantime = \"3h\"\nignoreip = \"198.51.100.0/24\"\n\n[jails.webapp]\nenabled = true\nfilter = \"custom-web\"\ncustom_patterns = [\"denied from <HOST>\"]\nsource = \"file\"\nlogpath = \"/var/log/webapp/access.log\"\nports = [80, 443]\nprotocol = \"tcp\"\nmaxretry = 6\nfindtime = \"5m\"\nbantime = \"1h\"\n"
+
+    let res: Result<bool, str> = apply_clotwall_toml(mut cfg, doc)
+    assert res.is_ok()
+    assert cfg.db_path == "/tmp/cw.db"
+    assert cfg.firewall == FirewallKind.DryRun
+    assert cfg.nft_table == "cw_test"
+    assert cfg.nft_reject
+    assert cfg.metrics_addr == "127.0.0.1:9292"
+    assert cfg.webhook_min_interval_s == 120u64
+    assert !cfg.protect_tailscale
+    assert cfg.protect_ssh_client
+    assert !cfg.multi_jail_escalation
+    assert cfg.max_tracked_ips == 1024u64
+    assert cfg.shadow_mode
+    assert cfg.ignore_cidrs.len() == 2u64
+    assert cfg.jails.len() == 2u64
+
+    assert cfg.jails[0].name == "sshd"
+    assert cfg.jails[0].ports.len() == 2u64
+    assert cfg.jails[0].ports[0] == "22"
+    assert cfg.jails[0].ports[1] == "2222"
+    assert cfg.jails[0].maxretry == 4u32
+    assert cfg.jails[0].findtime_s == 600u64
+    assert cfg.jails[0].bantime_s == 1800u64
+    assert cfg.jails[0].bantime_maxtime_s == 86400u64
+    assert cfg.jails[0].subnet_threshold == 4u32
+    assert cfg.jails[0].subnet_window_s == 1800u64
+    assert cfg.jails[0].subnet_bantime_s == 10800u64
+    assert cfg.jails[0].ignore_cidrs.len() == 1u64
+
+    assert cfg.jails[1].name == "webapp"
+    assert cfg.jails[1].filter == "custom-web"
+    assert cfg.jails[1].custom_patterns.len() == 1u64
+    assert cfg.jails[1].custom_patterns[0] == "denied from <HOST>"
+    assert cfg.jails[1].source == SourceKind.File
+    assert cfg.jails[1].logpath == "/var/log/webapp/access.log"
+    assert cfg.jails[1].ports.len() == 2u64
+    assert cfg.jails[1].ports[0] == "80"
+    assert cfg.jails[1].ports[1] == "443"
+
+    let errs: Vec<str> = validate_config(cfg)
+    assert errs.is_empty()
+
+    let bad_cfg: GlobalConfig = default_global_config()
+    let bad_res: Result<bool, str> = apply_clotwall_toml(mut bad_cfg, "[broken\nmaxretry = ")
+    assert bad_res.is_err()
+}
+
+test "cw_config_validate_config_errors" {
+    let cfg: GlobalConfig = default_global_config()
+    cfg.firewall = FirewallKind.Nftables
+    cfg.nft_table = "   "
+    cfg.max_tracked_ips = 0u64
+
+    let bad_jail: JailConfig = default_jail_config("")
+    bad_jail.maxretry = 0u32
+    bad_jail.findtime_s = 0u64
+    bad_jail.bantime_s = 0u64
+    bad_jail.source = SourceKind.File
+    bad_jail.logpath = ""
+    cfg.jails.push(move bad_jail)
+
+    let errs: Vec<str> = validate_config(cfg)
+    assert errs.len() >= 7u64
+}
+
+test "cw_config_security_fixes_includes_reserved_nft_ports_and_example" {
+    // [INCLUDES] section (any case) must be ignored rather than creating a jail.
+    let ini_inc: str = "[INCLUDES]\nbefore = paths-debian.conf\n[includes]\nafter = custom.local\n[sshd]\nenabled = true\nport = ssh,8000:8080\n"
+    let cfg_inc: GlobalConfig = default_global_config()
+    apply_fail2ban_ini(mut cfg_inc, ini_inc)
+    assert cfg_inc.jails.len() == 1u64
+    assert cfg_inc.jails[0].name == "sshd"
+    assert cfg_inc.jails[0].ports.len() == 2u64
+    assert cfg_inc.jails[0].ports[0] == "22"
+    assert cfg_inc.jails[0].ports[1] == "8000-8080"
+    assert validate_config(cfg_inc).is_empty()
+
+    // Reserved nft_table names must fail validate_config under Nftables.
+    let cfg_res1: GlobalConfig = default_global_config()
+    cfg_res1.firewall = FirewallKind.Nftables
+    cfg_res1.nft_table = "filter"
+    assert !validate_config(cfg_res1).is_empty()
+
+    let cfg_res2: GlobalConfig = default_global_config()
+    cfg_res2.firewall = FirewallKind.Nftables
+    cfg_res2.nft_table = "f2b-table"
+    assert !validate_config(cfg_res2).is_empty()
+
+    // Duplicate sanitized jail names and invalid ports must fail validate_config.
+    let cfg_dup: GlobalConfig = default_global_config()
+    let j1: JailConfig = default_jail_config("my-app")
+    j1.enabled = true
+    j1.ports.push("8000:8080")
+    let j2: JailConfig = default_jail_config("my.app")
+    j2.enabled = true
+    j2.ports.push("bogus")
+    cfg_dup.jails.push(move j1)
+    cfg_dup.jails.push(move j2)
+    assert validate_config(cfg_dup).len() >= 3u64
+
+    // TOML aliases (*_s, ignore_cidrs), service names, and colon port ranges.
+    let cfg_alias: GlobalConfig = default_global_config()
+    let alias_toml: str = "[global]\nwebhook_min_interval_s = 90\nignore_cidrs = [\"192.0.2.0/24\"]\n\n[jails.web]\nenabled = true\nports = [\"http\", \"https\", \"8000:8080\"]\nfindtime_s = 300\nbantime_s = 1200\nbantime_maxtime_s = 86400\nsubnet_window_s = 1800\nsubnet_bantime_s = 3600\nignore_cidrs = [\"198.51.100.0/24\"]\n"
+    assert apply_clotwall_toml(mut cfg_alias, alias_toml).is_ok()
+    assert cfg_alias.webhook_min_interval_s == 90u64
+    assert cfg_alias.ignore_cidrs.len() == 1u64
+    assert cfg_alias.jails[0].ports.len() == 3u64
+    assert cfg_alias.jails[0].ports[0] == "80"
+    assert cfg_alias.jails[0].ports[1] == "443"
+    assert cfg_alias.jails[0].ports[2] == "8000-8080"
+    assert cfg_alias.jails[0].findtime_s == 300u64
+    assert cfg_alias.jails[0].bantime_s == 1200u64
+    assert cfg_alias.jails[0].bantime_maxtime_s == 86400u64
+    assert cfg_alias.jails[0].subnet_window_s == 1800u64
+    assert cfg_alias.jails[0].subnet_bantime_s == 3600u64
+    assert cfg_alias.jails[0].ignore_cidrs.len() == 1u64
+    assert validate_config(cfg_alias).is_empty()
+
+    // Exact clotwall.example.toml structure parses cleanly with 2 enabled jails + global ignoreip.
+    let cfg_ex: GlobalConfig = default_global_config()
+    let ex_toml: str = "[global]\ndb_path = \"/var/lib/clotwall/clotwall.db\"\nfirewall = \"nftables\"\nnft_table = \"clotwall\"\nnft_reject = false\nmetrics_addr = \"127.0.0.1:9191\"\nmetrics_enabled = true\nwebhook_url = \"\"\nwebhook_min_interval = 60\nprotect_tailscale = true\nprotect_ssh_client = true\nmulti_jail_escalation = true\nmax_tracked_ips = 65536\nshadow_mode = false\nignoreip = [\"127.0.0.1/32\", \"::1/128\", \"192.0.2.0/24\", \"203.0.113.0/24\"]\n\n[jails.sshd]\nenabled = true\nfilter = \"sshd\"\nsource = \"journald\"\njournal_units = [\"ssh.service\", \"sshd.service\"]\njournal_comms = [\"sshd\", \"sshd-session\"]\nports = [\"22\"]\nprotocol = \"tcp\"\nmaxretry = 5\nfindtime = 600\nbantime = 3600\nbantime_increment = true\nbantime_factor = 2\nbantime_maxtime = 604800\nsubnet_escalation = true\nsubnet_threshold = 3\nsubnet_window = 3600\nsubnet_bantime = 7200\nignoreip = [\"192.0.2.10/32\"]\n\n[jails.nginx-http-auth]\nenabled = true\nfilter = \"nginx-http-auth\"\nsource = \"file\"\nlogpath = \"/var/log/nginx/error.log\"\nports = [\"80\", \"443\"]\nprotocol = \"tcp\"\nmaxretry = 5\nfindtime = 600\nbantime = 3600\nbantime_increment = true\nbantime_factor = 2\nbantime_maxtime = 604800\nsubnet_escalation = true\nsubnet_threshold = 4\nsubnet_window = 3600\nsubnet_bantime = 14400\ncustom_patterns = []\nignoreip = []\n"
+    assert apply_clotwall_toml(mut cfg_ex, ex_toml).is_ok()
+    assert cfg_ex.ignore_cidrs.len() == 4u64
+    assert cfg_ex.jails.len() == 2u64
+    assert cfg_ex.jails[0].enabled
+    assert cfg_ex.jails[1].enabled
+    assert cfg_ex.jails[0].name == "sshd"
+    assert cfg_ex.jails[1].name == "nginx-http-auth"
+    assert validate_config(cfg_ex).is_empty()
+}

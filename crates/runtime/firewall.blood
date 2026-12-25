@@ -1,0 +1,1147 @@
+/// Firewall enforcement backend for `clotwall`:
+/// - Primary next-gen `nftables` backend using split per-jail IPv4/IPv6 sets:
+///   host hash sets (`v4_<jail>` / `v6_<jail>`, `flags timeout;`) for single IPs
+///   with zero interval merge conflicts, and subnet interval sets
+///   (`v4net_<jail>` / `v6net_<jail>`, `flags interval, timeout; auto-merge;`)
+///   for escalated CIDRs — all auto-expiring inside the kernel without unban exec storms.
+/// - Fallback `iptables` / `ip6tables` backend using per-jail `clotwall-<jail>` chains.
+/// - `DryRun` backend (also forced whenever `cfg.shadow_mode` is `true`) that records
+///   every planned action in memory without spawning any external process.
+///
+/// Security: ZERO shell invocation anywhere. Every process is spawned directly via
+/// `std.sys.Command` with explicit argument vectors (or `nft -f -` over stdin via
+/// `std.sys.spawn_io` + `IoChild`), every identifier and port is strictly sanitized,
+/// and every IP/CIDR string comes exclusively from `cw_core.cidr_text`.
+namespace cw_runtime;
+
+/// Per-command wall-clock safety budget (15 seconds) so a stalled kernel/netlink
+/// call cannot hang the daemon indefinitely.
+priv const FW_CMD_TIMEOUT_NS: u64 = 15_000_000_000u64;
+
+/// Maximum length of a sanitized identifier used in nftables table/set names.
+priv const MAX_IDENT_LEN: u64 = 32u64;
+
+/// Maximum suffix length after `"clotwall-"` (9 bytes) so iptables chain names
+/// stay within the Linux `XT_EXTENSION_MAXNAMELEN - 1` (28-byte) limit.
+priv const MAX_IPT_SUFFIX_LEN: u64 = 19u64;
+
+priv struct IptChainSpec {
+    chain: str,
+    proto: str,
+    dports: str,
+}
+
+/// Firewall controller holding backend selection, sanitized table metadata,
+/// initialized `iptables` chain specs (for clean teardown), and the `DryRun` log.
+pub struct Firewall {
+    priv kind: cw_core.FirewallKind,
+    priv nft_table: str,
+    priv nft_reject: bool,
+    priv ipt_chains: Vec<IptChainSpec>,
+    priv log: Vec<str>,
+}
+
+/// Constructs a new `Firewall` from `cfg`.
+/// When `cfg.shadow_mode` is enabled, `FirewallKind.DryRun` is always enforced so
+/// shadow runs can never mutate host firewall rules.
+pub fn Firewall.new(cfg: cw_core.GlobalConfig) -> Firewall {
+    let effective_kind: cw_core.FirewallKind = if cfg.shadow_mode {
+        cw_core.FirewallKind.DryRun
+    } else {
+        cfg.firewall
+    };
+    Firewall {
+        kind: effective_kind,
+        nft_table: sanitize_ident(cfg.nft_table),
+        nft_reject: cfg.nft_reject,
+        ipt_chains: Vec.new(),
+        log: Vec.new(),
+    }
+}
+
+/// Returns a copy of all actions recorded by the `DryRun` backend.
+pub fn Firewall.dryrun_log(fw: Firewall) -> Vec<str> {
+    let out: Vec<str> = Vec.new();
+    for i in 0u64..fw.log.len() {
+        out.push(fw.log[i].clone());
+    }
+    out
+}
+
+priv fn is_ascii_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+/// Sanitizes a table or jail identifier strictly to `[a-zA-Z0-9_]`, capped at 32 chars.
+/// Returns `"default"` if no valid identifier bytes remain.
+pub fn sanitize_ident(raw: str) -> str {
+    let bs: Vec<u8> = std.bytes.of_str(raw);
+    let out: std.text.Builder = std.text.Builder.new();
+    let count: u64 = 0u64;
+    for i in 0u64..bs.len() {
+        if count >= MAX_IDENT_LEN {
+            break
+        }
+        let b: u8 = bs[i];
+        if is_ascii_ident_byte(b) && b < 128u8 {
+            out.push_byte(b);
+            count = count + 1u64;
+        }
+    }
+    if count == 0u64 {
+        "default"
+    } else {
+        std.text.Builder.finish(move out)
+    }
+}
+
+priv fn is_reserved_nft_name(lower: str) -> bool {
+    lower == "filter"
+        || lower == "nat"
+        || lower == "mangle"
+        || lower == "raw"
+        || lower == "inet"
+        || lower == "ip"
+        || lower == "ip6"
+        || lower == "f2btable"
+        || lower == "f2b-table"
+        || lower == "security"
+        || lower == "bridge"
+        || lower == "arp"
+        || lower == "netdev"
+}
+
+/// Returns `true` if `name` (raw or sanitized, case-insensitively) matches a reserved
+/// system or fail2ban nftables table name that `clotwall` must never create or flush.
+pub fn is_reserved_nft_table(name: str) -> bool {
+    let raw_lower: str = std.text.ascii_lower_str(std.text.trim(name));
+    let san_lower: str = std.text.ascii_lower_str(sanitize_ident(name));
+    is_reserved_nft_name(raw_lower) || is_reserved_nft_name(san_lower)
+}
+
+priv fn parse_port_digits(bs: [u8], start: u64, end: u64) -> u64 {
+    if start >= end {
+        return 0u64
+    }
+    let acc: u64 = 0u64;
+    for i in start..end {
+        let b: u8 = bs[i];
+        if b < 48u8 || b > 57u8 {
+            return 0u64
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64();
+        if acc > 65535u64 {
+            return 0u64
+        }
+    }
+    acc
+}
+
+/// Validates and canonicalizes a single port (`"22"`) or range (`"8000-8080"` or `"8000:8080"`).
+/// Colon ranges are normalized to dash syntax (`"8000-8080"`); iptables converts back to `':'`.
+/// Returns `""` for any invalid or out-of-range (`1..=65535`) input.
+priv fn sanitize_port(raw: str) -> str {
+    let trimmed: str = std.text.trim(raw);
+    let bs_vec: Vec<u8> = std.bytes.of_str(trimmed);
+    let bs: [u8] = bs_vec.view_of();
+    let n: u64 = bs.len;
+    if n == 0u64 {
+        return ""
+    }
+    let sep_at: u64 = n;
+    let sep_count: u64 = 0u64;
+    for i in 0u64..n {
+        if bs[i] == 45u8 || bs[i] == 58u8 {
+            sep_at = i;
+            sep_count = sep_count + 1u64;
+        }
+    }
+    if sep_count > 1u64 {
+        return ""
+    }
+    let out: std.text.Builder = std.text.Builder.new();
+    if sep_count == 0u64 {
+        let p: u64 = parse_port_digits(bs, 0u64, n);
+        if p == 0u64 {
+            return ""
+        }
+        out.push_u64(p);
+        std.text.Builder.finish(move out)
+    } else {
+        let lo: u64 = parse_port_digits(bs, 0u64, sep_at);
+        let hi: u64 = parse_port_digits(bs, sep_at + 1u64, n);
+        if lo == 0u64 || hi == 0u64 || lo > hi {
+            return ""
+        }
+        out.push_u64(lo);
+        out.push_str("-");
+        out.push_u64(hi);
+        std.text.Builder.finish(move out)
+    }
+}
+
+priv fn sanitize_proto(raw: str) -> str {
+    let lower: str = std.text.ascii_lower_str(std.text.trim(raw));
+    if lower == "tcp" {
+        "tcp"
+    } else if lower == "udp" {
+        "udp"
+    } else {
+        ""
+    }
+}
+
+priv fn ports_is_all(ports: Vec<str>) -> bool {
+    if ports.len() == 0u64 {
+        return true
+    }
+    for i in 0u64..ports.len() {
+        let lower: str = std.text.ascii_lower_str(std.text.trim(ports[i]));
+        if lower == "all" || lower == "*" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_valid_ports(ports: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new();
+    for i in 0u64..ports.len() {
+        let p: str = sanitize_port(ports[i]);
+        if p.len() > 0u64 {
+            out.push(p);
+        }
+    }
+    out
+}
+
+priv fn join_ports(ports: Vec<str>, sep: str, range_colon: bool) -> str {
+    let out: std.text.Builder = std.text.Builder.new();
+    for i in 0u64..ports.len() {
+        if i > 0u64 {
+            out.push_str(sep);
+        }
+        if range_colon {
+            let bs: Vec<u8> = std.bytes.of_str(ports[i]);
+            for k in 0u64..bs.len() {
+                let b: u8 = bs[k];
+                if b == 45u8 {
+                    out.push_str(":");
+                } else if b < 128u8 {
+                    out.push_byte(b);
+                }
+            }
+        } else {
+            out.push_str(ports[i]);
+        }
+    }
+    std.text.Builder.finish(move out)
+}
+
+priv fn is_v6_cidr(c: cw_core.Cidr) -> bool {
+    match c.addr {
+        std.sys.IpAddr.V4(_) => false,
+        std.sys.IpAddr.V6(_) => true,
+    }
+}
+
+priv fn is_host_cidr(c: cw_core.Cidr) -> bool {
+    match c.addr {
+        std.sys.IpAddr.V4(_) => c.prefix == 32u8,
+        std.sys.IpAddr.V6(_) => c.prefix == 128u8,
+    }
+}
+
+priv fn nft_set_name(jail_name: str, is_v6: bool, is_net: bool) -> str {
+    let j: str = sanitize_ident(jail_name);
+    let out: std.text.Builder = std.text.Builder.new();
+    if is_v6 {
+        if is_net {
+            out.push_str("v6net_");
+        } else {
+            out.push_str("v6_");
+        }
+    } else {
+        if is_net {
+            out.push_str("v4net_");
+        } else {
+            out.push_str("v4_");
+        }
+    }
+    out.push_str(j);
+    std.text.Builder.finish(move out)
+}
+
+priv fn ipt_chain_name(jail_name: str) -> str {
+    let j: str = sanitize_ident(jail_name);
+    let bs: Vec<u8> = std.bytes.of_str(j);
+    let out: std.text.Builder = std.text.Builder.new();
+    out.push_str("clotwall-");
+    let count: u64 = 0u64;
+    for i in 0u64..bs.len() {
+        if count >= MAX_IPT_SUFFIX_LEN {
+            break
+        }
+        let b: u8 = bs[i];
+        if b < 128u8 {
+            out.push_byte(b);
+            count = count + 1u64;
+        }
+    }
+    std.text.Builder.finish(move out)
+}
+
+priv fn ipt_bin(is_v6: bool) -> str {
+    if is_v6 { "ip6tables" } else { "iptables" }
+}
+
+priv fn compute_ttl_s(expires_at_s: u64, now_s: u64) -> u64 {
+    let ttl: u64 = if expires_at_s > now_s {
+        expires_at_s - now_s
+    } else {
+        60u64
+    };
+    if ttl == 0u64 { 1u64 } else { ttl }
+}
+
+priv fn nft_verdict(reject: bool, is_v6: bool) -> str {
+    if !reject {
+        "drop"
+    } else if is_v6 {
+        "reject with icmpv6 port-unreachable"
+    } else {
+        "reject with icmp port-unreachable"
+    }
+}
+
+priv fn push_nft_rule(
+    mut b: std.text.Builder,
+    jail_id: str,
+    proto: str,
+    ports_csv: str,
+    reject: bool,
+    is_v6: bool,
+    is_net: bool,
+) {
+    b.push_str("        ");
+    if proto.len() > 0u64 && ports_csv.len() > 0u64 {
+        b.push_str(proto);
+        b.push_str(" dport { ");
+        b.push_str(ports_csv);
+        b.push_str(" } ");
+    }
+    if is_v6 {
+        if is_net {
+            b.push_str("ip6 saddr @v6net_");
+        } else {
+            b.push_str("ip6 saddr @v6_");
+        }
+    } else {
+        if is_net {
+            b.push_str("ip saddr @v4net_");
+        } else {
+            b.push_str("ip saddr @v4_");
+        }
+    }
+    b.push_str(jail_id);
+    b.push_str(" ");
+    b.push_line(nft_verdict(reject, is_v6));
+}
+
+/// Builds an atomic, idempotent `nft -f -` initialization script for `table_name`.
+/// Creates per-jail IPv4/IPv6 host hash sets (`flags timeout;`) and subnet interval sets
+/// (`flags interval, timeout; auto-merge;`), plus a single `cw_input` filter chain at
+/// `priority filter - 1`.
+pub fn build_nft_init_script(table_name: str, reject: bool, jails: Vec<cw_core.JailConfig>) -> str {
+    let tbl: str = sanitize_ident(table_name);
+    let b: std.text.Builder = std.text.Builder.new();
+
+    b.push_str("add table inet ");
+    b.push_line(tbl);
+    b.push_str("flush table inet ");
+    b.push_line(tbl);
+    b.push_str("table inet ");
+    b.push_str(tbl);
+    b.push_line(" {");
+
+    for i in 0u64..jails.len() {
+        let j: cw_core.JailConfig = jails[i];
+        if !j.enabled {
+            continue
+        }
+        let jid: str = sanitize_ident(j.name);
+        b.push_str("    set v4_");
+        b.push_str(jid);
+        b.push_line(" { type ipv4_addr; flags timeout; }");
+        b.push_str("    set v6_");
+        b.push_str(jid);
+        b.push_line(" { type ipv6_addr; flags timeout; }");
+        b.push_str("    set v4net_");
+        b.push_str(jid);
+        b.push_line(" { type ipv4_addr; flags interval, timeout; auto-merge; }");
+        b.push_str("    set v6net_");
+        b.push_str(jid);
+        b.push_line(" { type ipv6_addr; flags interval, timeout; auto-merge; }");
+    }
+
+    b.push_line("    chain cw_input {");
+    b.push_line("        type filter hook input priority filter - 1; policy accept;");
+
+    for i in 0u64..jails.len() {
+        let j: cw_core.JailConfig = jails[i];
+        if !j.enabled {
+            continue
+        }
+        let jid: str = sanitize_ident(j.name);
+        let match_all: bool = ports_is_all(j.ports);
+        let proto: str = if match_all { "" } else { sanitize_proto(j.protocol) };
+        let valid_ports: Vec<str> = if match_all || proto.len() == 0u64 {
+            Vec.new()
+        } else {
+            collect_valid_ports(j.ports)
+        };
+        let ports_csv: str = if valid_ports.len() == 0u64 {
+            ""
+        } else {
+            join_ports(valid_ports, ", ", false)
+        };
+        push_nft_rule(mut b, jid, proto, ports_csv, reject, false, false);
+        push_nft_rule(mut b, jid, proto, ports_csv, reject, false, true);
+        push_nft_rule(mut b, jid, proto, ports_csv, reject, true, false);
+        push_nft_rule(mut b, jid, proto, ports_csv, reject, true, true);
+    }
+
+    b.push_line("    }");
+    b.push_line("}");
+    std.text.Builder.finish(move b)
+}
+
+/// Builds an `nft -f -` command adding `target` (single host IP or network CIDR) to the
+/// jail's matching host hash set (`v4_`/`v6_`) or subnet interval set (`v4net_`/`v6net_`)
+/// with kernel-managed expiration `timeout <ttl_s>s`.
+pub fn build_nft_ban_script(table_name: str, jail_name: str, target: cw_core.Cidr, ttl_s: u64) -> str {
+    let tbl: str = sanitize_ident(table_name);
+    let sname: str = nft_set_name(jail_name, is_v6_cidr(target), !is_host_cidr(target));
+    let cidr: str = cw_core.cidr_text(target);
+    let safe_ttl: u64 = if ttl_s == 0u64 { 1u64 } else { ttl_s };
+
+    let b: std.text.Builder = std.text.Builder.new();
+    b.push_str("add element inet ");
+    b.push_str(tbl);
+    b.push_str(" ");
+    b.push_str(sname);
+    b.push_str(" { ");
+    b.push_str(cidr);
+    b.push_str(" timeout ");
+    b.push_u64(safe_ttl);
+    b.push_line("s }");
+    std.text.Builder.finish(move b)
+}
+
+/// Builds an `nft -f -` command removing `target` from the jail's matching host hash set
+/// (`v4_`/`v6_`) or subnet interval set (`v4net_`/`v6net_`).
+pub fn build_nft_unban_script(table_name: str, jail_name: str, target: cw_core.Cidr) -> str {
+    let tbl: str = sanitize_ident(table_name);
+    let sname: str = nft_set_name(jail_name, is_v6_cidr(target), !is_host_cidr(target));
+    let cidr: str = cw_core.cidr_text(target);
+
+    let b: std.text.Builder = std.text.Builder.new();
+    b.push_str("delete element inet ");
+    b.push_str(tbl);
+    b.push_str(" ");
+    b.push_str(sname);
+    b.push_str(" { ");
+    b.push_str(cidr);
+    b.push_line(" }");
+    std.text.Builder.finish(move b)
+}
+
+priv fn exit_is_zero(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn format_cmd_err(prefix: str, out: std.sys.Output) -> str {
+    let b: std.text.Builder = std.text.Builder.new();
+    b.push_str(prefix);
+    b.push_str(" (");
+    b.push_str(std.text.show(out.status));
+    b.push_str("): ");
+    let detail: str = std.text.trim(out.stderr);
+    if detail.len() > 0u64 {
+        b.push_str(detail);
+    } else {
+        b.push_str(std.text.trim(out.stdout));
+    }
+    std.text.Builder.finish(move b)
+}
+
+priv fn is_missing_err(stderr: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(stderr);
+    std.text.contains(lower, "does not exist")
+        || std.text.contains(lower, "no such file")
+        || std.text.contains(lower, "not found")
+        || std.text.contains(lower, "no rule")
+        || std.text.contains(lower, "bad rule")
+        || std.text.contains(lower, "enoent")
+        || std.text.contains(lower, "no chain/target/match")
+}
+
+priv fn is_exists_or_overlap_err(stderr: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(stderr);
+    std.text.contains(lower, "exist")
+        || std.text.contains(lower, "overlap")
+        || std.text.contains(lower, "conflict")
+}
+
+/// Runs `nft -f -` directly (no shell), streaming `script` over stdin via `IoChild`.
+/// Every exit path consumes the linear `IoChild` handle cleanly.
+priv fn run_nft_stdin(script: str) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("nft");
+    std.sys.arg(mut cmd, "-f");
+    std.sys.arg(mut cmd, "-");
+    std.sys.timeout(mut cmd, FW_CMD_TIMEOUT_NS);
+
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        e => Result.Err(e),
+    };
+    match move spawned {
+        Result.Err { error } => {
+            let b: std.text.Builder = std.text.Builder.new();
+            b.push_str("nft spawn failed: ");
+            b.push_str(std.text.show(error));
+            Result.Err(std.text.Builder.finish(move b))
+        },
+        Result.Ok { value } => {
+            let child: std.sys.IoChild = move value;
+            let payload: Vec<u8> = std.bytes.of_str(script);
+            let write_err: Option<std.sys.IoError> = try {
+                child.write_all(payload.view_of())?
+                Option.None
+            } catch {
+                e => Option.Some(e),
+            };
+            if write_err is Option.Some(err) {
+                std.sys.IoChild.abort(move child);
+                let b: std.text.Builder = std.text.Builder.new();
+                b.push_str("nft stdin write failed: ");
+                b.push_str(std.text.show(err));
+                return Result.Err(std.text.Builder.finish(move b))
+            }
+            let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                Result.Ok(std.sys.IoChild.close(move child)?)
+            } catch {
+                e => Result.Err(e),
+            };
+            match closed {
+                Result.Ok(out) => Result.Ok(out),
+                Result.Err(err) => {
+                    let b: std.text.Builder = std.text.Builder.new();
+                    b.push_str("nft close failed: ");
+                    b.push_str(std.text.show(err));
+                    Result.Err(std.text.Builder.finish(move b))
+                },
+            }
+        },
+    }
+}
+
+/// Runs `program` directly with explicit `args` (no shell).
+priv fn run_exec(program: str, args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program);
+    for i in 0u64..args.len() {
+        std.sys.arg(mut cmd, args[i].clone());
+    }
+    std.sys.timeout(mut cmd, FW_CMD_TIMEOUT_NS);
+
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => Result.Err(e),
+    };
+    match res {
+        Result.Ok(out) => Result.Ok(out),
+        Result.Err(err) => {
+            let b: std.text.Builder = std.text.Builder.new();
+            b.push_str(program);
+            b.push_str(" exec failed: ");
+            b.push_str(std.text.show(err));
+            Result.Err(std.text.Builder.finish(move b))
+        },
+    }
+}
+
+priv fn build_ipt_jump_args(op: str, pos: str, proto: str, dports: str, chain: str) -> Vec<str> {
+    let args: Vec<str> = Vec.new();
+    args.push(op.clone());
+    args.push("INPUT");
+    if pos.len() > 0u64 {
+        args.push(pos.clone());
+    }
+    if proto.len() > 0u64 && dports.len() > 0u64 {
+        args.push("-p");
+        args.push(proto.clone());
+        args.push("-m");
+        args.push("multiport");
+        args.push("--dports");
+        args.push(dports.clone());
+    }
+    args.push("-j");
+    args.push(chain.clone());
+    args
+}
+
+priv fn ipt_exec_checked(bin: str, args: Vec<str>, allow_exists: bool, allow_missing: bool) -> Result<bool, str> needs { std.sys.Process } {
+    match run_exec(bin, args) {
+        Result.Err(e) => Result.Err(e),
+        Result.Ok(out) => {
+            if exit_is_zero(out.status) {
+                Result.Ok(true)
+            } else if allow_exists && is_exists_or_overlap_err(out.stderr) {
+                Result.Ok(true)
+            } else if allow_missing && is_missing_err(out.stderr) {
+                Result.Ok(false)
+            } else {
+                Result.Err(format_cmd_err(bin, out))
+            }
+        },
+    }
+}
+
+priv fn ipt_init_family(is_v6: bool, spec: IptChainSpec) -> Result<bool, str> needs { std.sys.Process } {
+    let bin: str = ipt_bin(is_v6);
+
+    let mk_args: Vec<str> = Vec.new();
+    mk_args.push("-N");
+    mk_args.push(spec.chain.clone());
+    match ipt_exec_checked(bin, mk_args, true, false) {
+        Result.Err(e) => return Result.Err(e),
+        Result.Ok(_) => (),
+    }
+
+    let fl_args: Vec<str> = Vec.new();
+    fl_args.push("-F");
+    fl_args.push(spec.chain.clone());
+    match ipt_exec_checked(bin, fl_args, false, false) {
+        Result.Err(e) => return Result.Err(e),
+        Result.Ok(_) => (),
+    }
+
+    let chk_args: Vec<str> = build_ipt_jump_args("-C", "", spec.proto.clone(), spec.dports.clone(), spec.chain.clone());
+    let exists: bool = match run_exec(bin, chk_args) {
+        Result.Err(e) => return Result.Err(e),
+        Result.Ok(out) => exit_is_zero(out.status),
+    };
+    if !exists {
+        let ins_args: Vec<str> = build_ipt_jump_args("-I", "1", spec.proto.clone(), spec.dports.clone(), spec.chain.clone());
+        match ipt_exec_checked(bin, ins_args, false, false) {
+            Result.Err(e) => return Result.Err(e),
+            Result.Ok(_) => (),
+        }
+    }
+    Result.Ok(true)
+}
+
+priv fn ipt_teardown_family(is_v6: bool, spec: IptChainSpec) -> Result<bool, str> needs { std.sys.Process } {
+    let bin: str = ipt_bin(is_v6);
+
+    let del_args: Vec<str> = build_ipt_jump_args("-D", "", spec.proto.clone(), spec.dports.clone(), spec.chain.clone());
+    match ipt_exec_checked(bin, del_args, false, true) {
+        Result.Err(e) => return Result.Err(e),
+        Result.Ok(_) => (),
+    }
+
+    let fl_args: Vec<str> = Vec.new();
+    fl_args.push("-F");
+    fl_args.push(spec.chain.clone());
+    match ipt_exec_checked(bin, fl_args, false, true) {
+        Result.Err(e) => return Result.Err(e),
+        Result.Ok(_) => (),
+    }
+
+    let x_args: Vec<str> = Vec.new();
+    x_args.push("-X");
+    x_args.push(spec.chain.clone());
+    match ipt_exec_checked(bin, x_args, false, true) {
+        Result.Err(e) => Result.Err(e),
+        Result.Ok(_) => Result.Ok(true),
+    }
+}
+
+/// Initializes firewall tables, sets, chains, and rules for all enabled jails.
+pub fn Firewall.init(mut fw: Firewall, jails: Vec<cw_core.JailConfig>) -> Result<bool, str> needs { std.sys.Process } {
+    match fw.kind {
+        cw_core.FirewallKind.DryRun => {
+            let enabled: u64 = 0u64;
+            let b: std.text.Builder = std.text.Builder.new();
+            b.push_str("init table=");
+            b.push_str(fw.nft_table);
+            b.push_str(" reject=");
+            b.push_bool(fw.nft_reject);
+            b.push_str(" jails=");
+            for i in 0u64..jails.len() {
+                if jails[i].enabled {
+                    if enabled > 0u64 {
+                        b.push_str(",");
+                    }
+                    b.push_str(sanitize_ident(jails[i].name));
+                    enabled = enabled + 1u64;
+                }
+            }
+            if enabled == 0u64 {
+                b.push_str("none");
+            }
+            fw.log.push(std.text.Builder.finish(move b));
+            Result.Ok(true)
+        },
+        cw_core.FirewallKind.Nftables => {
+            if is_reserved_nft_table(fw.nft_table) {
+                let b: std.text.Builder = std.text.Builder.new();
+                b.push_str("refusing to touch reserved nftables table '");
+                b.push_str(fw.nft_table);
+                b.push_str("'");
+                return Result.Err(std.text.Builder.finish(move b))
+            }
+            let script: str = build_nft_init_script(fw.nft_table, fw.nft_reject, jails);
+            match run_nft_stdin(script) {
+                Result.Err(e) => Result.Err(e),
+                Result.Ok(out) => {
+                    if !exit_is_zero(out.status) {
+                        Result.Err(format_cmd_err("nft init failed", out))
+                    } else {
+                        Result.Ok(true)
+                    }
+                },
+            }
+        },
+        cw_core.FirewallKind.Iptables => {
+            fw.ipt_chains.clear();
+            for i in 0u64..jails.len() {
+                let j: cw_core.JailConfig = jails[i];
+                if !j.enabled {
+                    continue
+                }
+                let match_all: bool = ports_is_all(j.ports);
+                let proto: str = if match_all { "" } else { sanitize_proto(j.protocol) };
+                let valid_ports: Vec<str> = if match_all || proto.len() == 0u64 {
+                    Vec.new()
+                } else {
+                    collect_valid_ports(j.ports)
+                };
+                let dports: str = if valid_ports.len() == 0u64 {
+                    ""
+                } else {
+                    join_ports(valid_ports, ",", true)
+                };
+                let spec: IptChainSpec = IptChainSpec {
+                    chain: ipt_chain_name(j.name),
+                    proto,
+                    dports,
+                };
+                match ipt_init_family(false, spec) {
+                    Result.Err(e) => return Result.Err(e),
+                    Result.Ok(_) => (),
+                }
+                match ipt_init_family(true, spec) {
+                    Result.Err(e) => return Result.Err(e),
+                    Result.Ok(_) => (),
+                }
+                fw.ipt_chains.push(spec);
+            }
+            Result.Ok(true)
+        },
+    }
+}
+
+/// Applies a host or CIDR ban record with kernel-managed expiration where supported.
+pub fn Firewall.apply_ban(mut fw: Firewall, rec: cw_core.BanRecord, now_s: u64) -> Result<bool, str> needs { std.sys.Process } {
+    let ttl_s: u64 = compute_ttl_s(rec.expires_at_s, now_s);
+    let cidr: str = cw_core.cidr_text(rec.target);
+
+    match fw.kind {
+        cw_core.FirewallKind.DryRun => {
+            let b: std.text.Builder = std.text.Builder.new();
+            b.push_str("ban jail=");
+            b.push_str(sanitize_ident(rec.jail));
+            b.push_str(" target=");
+            b.push_str(cidr);
+            b.push_str(" subnet=");
+            b.push_bool(rec.is_subnet);
+            b.push_str(" ttl=");
+            b.push_u64(ttl_s);
+            b.push_str("s");
+            fw.log.push(std.text.Builder.finish(move b));
+            Result.Ok(true)
+        },
+        cw_core.FirewallKind.Nftables => {
+            let add_script: str = build_nft_ban_script(fw.nft_table, rec.jail, rec.target, ttl_s);
+            let out: std.sys.Output = match run_nft_stdin(add_script) {
+                Result.Err(e) => return Result.Err(e),
+                Result.Ok(v) => v,
+            };
+            if exit_is_zero(out.status) {
+                return Result.Ok(true)
+            }
+            if is_exists_or_overlap_err(out.stderr) {
+                let del_script: str = build_nft_unban_script(fw.nft_table, rec.jail, rec.target);
+                let _ = run_nft_stdin(del_script);
+                match run_nft_stdin(add_script) {
+                    Result.Err(e) => return Result.Err(e),
+                    Result.Ok(retry_out) => {
+                        if exit_is_zero(retry_out.status) {
+                            return Result.Ok(true)
+                        }
+                        return Result.Err(format_cmd_err("nft ban retry failed", retry_out))
+                    },
+                }
+            }
+            Result.Err(format_cmd_err("nft ban failed", out))
+        },
+        cw_core.FirewallKind.Iptables => {
+            let bin: str = ipt_bin(is_v6_cidr(rec.target));
+            let chain: str = ipt_chain_name(rec.jail);
+
+            let chk_args: Vec<str> = Vec.new();
+            chk_args.push("-C");
+            chk_args.push(chain.clone());
+            chk_args.push("-s");
+            chk_args.push(cidr.clone());
+            chk_args.push("-j");
+            chk_args.push("DROP");
+            let present: bool = match run_exec(bin, chk_args) {
+                Result.Err(e) => return Result.Err(e),
+                Result.Ok(chk_out) => exit_is_zero(chk_out.status),
+            };
+            if present {
+                return Result.Ok(true)
+            }
+
+            let ins_args: Vec<str> = Vec.new();
+            ins_args.push("-I");
+            ins_args.push(chain);
+            ins_args.push("1");
+            ins_args.push("-s");
+            ins_args.push(cidr);
+            ins_args.push("-j");
+            ins_args.push("DROP");
+            ipt_exec_checked(bin, ins_args, false, false)
+        },
+    }
+}
+
+/// Removes a host or CIDR ban from the jail. Missing elements/rules are treated cleanly.
+pub fn Firewall.apply_unban(mut fw: Firewall, jail: str, target: cw_core.Cidr) -> Result<bool, str> needs { std.sys.Process } {
+    let cidr: str = cw_core.cidr_text(target);
+
+    match fw.kind {
+        cw_core.FirewallKind.DryRun => {
+            let b: std.text.Builder = std.text.Builder.new();
+            b.push_str("unban jail=");
+            b.push_str(sanitize_ident(jail));
+            b.push_str(" target=");
+            b.push_str(cidr);
+            fw.log.push(std.text.Builder.finish(move b));
+            Result.Ok(true)
+        },
+        cw_core.FirewallKind.Nftables => {
+            let script: str = build_nft_unban_script(fw.nft_table, jail, target);
+            match run_nft_stdin(script) {
+                Result.Err(e) => Result.Err(e),
+                Result.Ok(out) => {
+                    if exit_is_zero(out.status) {
+                        Result.Ok(true)
+                    } else if is_missing_err(out.stderr) {
+                        Result.Ok(false)
+                    } else {
+                        Result.Err(format_cmd_err("nft unban failed", out))
+                    }
+                },
+            }
+        },
+        cw_core.FirewallKind.Iptables => {
+            let bin: str = ipt_bin(is_v6_cidr(target));
+            let chain: str = ipt_chain_name(jail);
+
+            let del_args: Vec<str> = Vec.new();
+            del_args.push("-D");
+            del_args.push(chain);
+            del_args.push("-s");
+            del_args.push(cidr);
+            del_args.push("-j");
+            del_args.push("DROP");
+            ipt_exec_checked(bin, del_args, false, true)
+        },
+    }
+}
+
+/// Removes all clotwall-managed firewall state (tables, chains, and jump rules).
+/// Missing tables or chains are ignored cleanly.
+pub fn Firewall.teardown(mut fw: Firewall) -> Result<bool, str> needs { std.sys.Process } {
+    match fw.kind {
+        cw_core.FirewallKind.DryRun => {
+            let b: std.text.Builder = std.text.Builder.new();
+            b.push_str("teardown table=");
+            b.push_str(fw.nft_table);
+            fw.log.push(std.text.Builder.finish(move b));
+            Result.Ok(true)
+        },
+        cw_core.FirewallKind.Nftables => {
+            let args: Vec<str> = Vec.new();
+            args.push("delete");
+            args.push("table");
+            args.push("inet");
+            args.push(fw.nft_table.clone());
+            match run_exec("nft", args) {
+                Result.Err(e) => Result.Err(e),
+                Result.Ok(out) => {
+                    if exit_is_zero(out.status) {
+                        Result.Ok(true)
+                    } else if is_missing_err(out.stderr) {
+                        Result.Ok(false)
+                    } else {
+                        Result.Err(format_cmd_err("nft teardown failed", out))
+                    }
+                },
+            }
+        },
+        cw_core.FirewallKind.Iptables => {
+            let first_err: str = "";
+            for i in 0u64..fw.ipt_chains.len() {
+                let spec: IptChainSpec = fw.ipt_chains[i];
+                let r4: Result<bool, str> = ipt_teardown_family(false, spec);
+                match r4 {
+                    Result.Ok(_) => (),
+                    Result.Err(e) => {
+                        if first_err.len() == 0u64 {
+                            first_err = e;
+                        }
+                    },
+                }
+                let r6: Result<bool, str> = ipt_teardown_family(true, spec);
+                match r6 {
+                    Result.Ok(_) => (),
+                    Result.Err(e) => {
+                        if first_err.len() == 0u64 {
+                            first_err = e;
+                        }
+                    },
+                }
+            }
+            fw.ipt_chains.clear();
+            if first_err.len() > 0u64 {
+                Result.Err(first_err)
+            } else {
+                Result.Ok(true)
+            }
+        },
+    }
+}
+
+priv fn fw_test_v4(s: str, prefix: u8) -> cw_core.Cidr fails { std.Malformed } {
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(s)?;
+    cw_core.Cidr { addr: std.sys.IpAddr.V4(ip), prefix }
+}
+
+priv fn fw_test_v6(s: str, prefix: u8) -> cw_core.Cidr fails { std.Malformed } {
+    let ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse(s)?;
+    cw_core.Cidr { addr: std.sys.IpAddr.V6(ip), prefix }
+}
+
+test "firewall_sanitize_ident_strips_metacharacters_and_caps_len" {
+    assert sanitize_ident("sshd") == "sshd"
+    assert sanitize_ident("nginx_http_auth") == "nginx_http_auth"
+    assert sanitize_ident("foo; rm -rf /") == "foormrf"
+    assert sanitize_ident("bad\"name'with spaces") == "badnamewithspaces"
+    assert sanitize_ident(";;;  ''") == "default"
+    assert sanitize_ident("") == "default"
+    let long: str = "abcdefghijklmnopqrstuvwxyz0123456789_extra"
+    assert sanitize_ident(long).len() == 32u64
+    assert sanitize_ident(long) == "abcdefghijklmnopqrstuvwxyz012345"
+}
+
+test "firewall_rejects_reserved_nft_tables" {
+    assert is_reserved_nft_table("filter")
+    assert is_reserved_nft_table("FILTER")
+    assert is_reserved_nft_table("  Nat ")
+    assert is_reserved_nft_table("mangle")
+    assert is_reserved_nft_table("raw")
+    assert is_reserved_nft_table("inet")
+    assert is_reserved_nft_table("ip")
+    assert is_reserved_nft_table("ip6")
+    assert is_reserved_nft_table("ip-6")
+    assert is_reserved_nft_table("f2btable")
+    assert is_reserved_nft_table("f2b-table")
+    assert is_reserved_nft_table("F2B-Table")
+    assert is_reserved_nft_table("security")
+    assert is_reserved_nft_table("bridge")
+    assert is_reserved_nft_table("arp")
+    assert is_reserved_nft_table("netdev")
+    assert !is_reserved_nft_table("clotwall")
+    assert !is_reserved_nft_table("clotwall_custom")
+
+    let cfg: cw_core.GlobalConfig = cw_core.default_global_config();
+    cfg.firewall = cw_core.FirewallKind.Nftables;
+    cfg.nft_table = "f2b-table";
+    let fw: Firewall = Firewall.new(cfg);
+
+    let ssh: cw_core.JailConfig = cw_core.default_jail_config("sshd");
+    ssh.ports.push("22");
+    let jails: Vec<cw_core.JailConfig> = Vec.new();
+    jails.push(ssh);
+
+    provide { std.sys.Process.Test } {
+        let res: Result<bool, str> = Firewall.init(mut fw, jails);
+        match res {
+            Result.Err(msg) => assert std.text.contains(msg, "refusing to touch reserved nftables table"),
+            Result.Ok(_) => assert false,
+        }
+    }
+}
+
+test "firewall_sanitize_port_accepts_colon_and_dash_ranges" {
+    assert sanitize_port("22") == "22"
+    assert sanitize_port("8000-8080") == "8000-8080"
+    assert sanitize_port("8000:8080") == "8000-8080"
+    assert sanitize_port(" 443 ") == "443"
+    assert sanitize_port("8000:8080:9000") == ""
+    assert sanitize_port("8000-8080:9000") == ""
+    assert sanitize_port("8080:8000") == ""
+    assert sanitize_port("0:80") == ""
+    assert sanitize_port("1:65536") == ""
+    assert sanitize_port(":80") == ""
+    assert sanitize_port("80:") == ""
+}
+
+test "firewall_build_nft_init_script_drop_and_reject" {
+    let ssh: cw_core.JailConfig = cw_core.default_jail_config("sshd");
+    ssh.ports.push("22");
+    ssh.protocol = "tcp";
+
+    let web: cw_core.JailConfig = cw_core.default_jail_config("nginx;bad");
+    web.ports.push("80");
+    web.ports.push("8000:8080");
+    web.protocol = "tcp";
+
+    let disabled: cw_core.JailConfig = cw_core.default_jail_config("unused");
+    disabled.enabled = false;
+
+    let jails: Vec<cw_core.JailConfig> = Vec.new();
+    jails.push(ssh);
+    jails.push(web);
+    jails.push(disabled);
+
+    let drop_script: str = build_nft_init_script("clotwall", false, jails);
+    assert std.text.contains(drop_script, "add table inet clotwall")
+    assert std.text.contains(drop_script, "flush table inet clotwall")
+    assert std.text.contains(drop_script, "table inet clotwall {")
+    assert std.text.contains(drop_script, "set v4_sshd { type ipv4_addr; flags timeout; }")
+    assert std.text.contains(drop_script, "set v6_sshd { type ipv6_addr; flags timeout; }")
+    assert std.text.contains(drop_script, "set v4net_sshd { type ipv4_addr; flags interval, timeout; auto-merge; }")
+    assert std.text.contains(drop_script, "set v6net_sshd { type ipv6_addr; flags interval, timeout; auto-merge; }")
+    assert std.text.contains(drop_script, "set v4_nginxbad { type ipv4_addr; flags timeout; }")
+    assert std.text.contains(drop_script, "set v4net_nginxbad { type ipv4_addr; flags interval, timeout; auto-merge; }")
+    assert std.text.contains(drop_script, "tcp dport { 22 } ip saddr @v4_sshd drop")
+    assert std.text.contains(drop_script, "tcp dport { 22 } ip saddr @v4net_sshd drop")
+    assert std.text.contains(drop_script, "tcp dport { 22 } ip6 saddr @v6_sshd drop")
+    assert std.text.contains(drop_script, "tcp dport { 22 } ip6 saddr @v6net_sshd drop")
+    assert std.text.contains(drop_script, "tcp dport { 80, 8000-8080 } ip saddr @v4_nginxbad drop")
+    assert std.text.contains(drop_script, "tcp dport { 80, 8000-8080 } ip saddr @v4net_nginxbad drop")
+    assert !std.text.contains(drop_script, "unused")
+    assert !std.text.contains(drop_script, "nginx;bad")
+
+    let rej_jails: Vec<cw_core.JailConfig> = Vec.new();
+    let ssh2: cw_core.JailConfig = cw_core.default_jail_config("sshd");
+    ssh2.ports.push("22");
+    ssh2.protocol = "tcp";
+    rej_jails.push(ssh2);
+
+    let rej_script: str = build_nft_init_script("clotwall", true, rej_jails);
+    assert std.text.contains(rej_script, "tcp dport { 22 } ip saddr @v4_sshd reject with icmp port-unreachable")
+    assert std.text.contains(rej_script, "tcp dport { 22 } ip saddr @v4net_sshd reject with icmp port-unreachable")
+    assert std.text.contains(rej_script, "tcp dport { 22 } ip6 saddr @v6_sshd reject with icmpv6 port-unreachable")
+    assert std.text.contains(rej_script, "tcp dport { 22 } ip6 saddr @v6net_sshd reject with icmpv6 port-unreachable")
+}
+
+test "firewall_build_nft_ban_and_unban_scripts_v4_v6_and_cidrs" {
+    let ip4: cw_core.Cidr = fw_test_v4("203.0.113.7", 32u8)?;
+    let net4: cw_core.Cidr = fw_test_v4("198.51.100.0", 24u8)?;
+    let ip6: cw_core.Cidr = fw_test_v6("2001:db8::1", 128u8)?;
+    let net6: cw_core.Cidr = fw_test_v6("2001:db8:abcd::", 48u8)?;
+
+    let b4: str = build_nft_ban_script("clotwall", "sshd", ip4, 3600u64);
+    assert b4 == "add element inet clotwall v4_sshd { 203.0.113.7 timeout 3600s }\n"
+        || b4 == "add element inet clotwall v4_sshd { 203.0.113.7/32 timeout 3600s }\n"
+
+    let bn4: str = build_nft_ban_script("clotwall", "sshd", net4, 7200u64);
+    assert bn4 == "add element inet clotwall v4net_sshd { 198.51.100.0/24 timeout 7200s }\n"
+
+    let b6: str = build_nft_ban_script("clotwall", "sshd", ip6, 0u64);
+    assert std.text.contains(b6, "add element inet clotwall v6_sshd { 2001:db8::1")
+    assert std.text.contains(b6, "timeout 1s }")
+
+    let bn6: str = build_nft_ban_script("clotwall", "sshd", net6, 1800u64);
+    assert bn6 == "add element inet clotwall v6net_sshd { 2001:db8:abcd::/48 timeout 1800s }\n"
+
+    let un_ip4: str = build_nft_unban_script("clotwall", "sshd", ip4);
+    assert un_ip4 == "delete element inet clotwall v4_sshd { 203.0.113.7 }\n"
+
+    let un4: str = build_nft_unban_script("clotwall", "sshd", net4);
+    assert un4 == "delete element inet clotwall v4net_sshd { 198.51.100.0/24 }\n"
+
+    let un_ip6: str = build_nft_unban_script("clotwall", "sshd", ip6);
+    assert un_ip6 == "delete element inet clotwall v6_sshd { 2001:db8::1 }\n"
+
+    let un6: str = build_nft_unban_script("clotwall", "sshd", net6);
+    assert un6 == "delete element inet clotwall v6net_sshd { 2001:db8:abcd::/48 }\n"
+}
+
+test "firewall_dryrun_records_lifecycle_without_spawning" {
+    let cfg: cw_core.GlobalConfig = cw_core.default_global_config();
+    cfg.firewall = cw_core.FirewallKind.DryRun;
+    let fw: Firewall = Firewall.new(cfg);
+
+    let ssh: cw_core.JailConfig = cw_core.default_jail_config("sshd");
+    ssh.ports.push("22");
+    let jails: Vec<cw_core.JailConfig> = Vec.new();
+    jails.push(ssh);
+
+    let target: cw_core.Cidr = fw_test_v4("198.51.100.0", 24u8)?;
+    let rec: cw_core.BanRecord = cw_core.BanRecord {
+        jail: "sshd",
+        target,
+        is_subnet: true,
+        banned_at_s: 1000u64,
+        expires_at_s: 4600u64,
+        offense_count: 3u32,
+        reason: "subnet escalation",
+    };
+
+    provide { std.sys.Process.Test } {
+        let r_init: Result<bool, str> = Firewall.init(mut fw, jails);
+        assert r_init == Result.Ok(true)
+
+        let r_ban: Result<bool, str> = Firewall.apply_ban(mut fw, rec, 1000u64);
+        assert r_ban == Result.Ok(true)
+
+        let r_unban: Result<bool, str> = Firewall.apply_unban(mut fw, "sshd", target);
+        assert r_unban == Result.Ok(true)
+
+        let r_td: Result<bool, str> = Firewall.teardown(mut fw);
+        assert r_td == Result.Ok(true)
+    }
+
+    let logs: Vec<str> = Firewall.dryrun_log(fw);
+    assert logs.len() == 4u64
+    assert std.text.contains(logs[0u64], "init table=clotwall")
+    assert std.text.contains(logs[0u64], "jails=sshd")
+    assert std.text.contains(logs[1u64], "ban jail=sshd target=198.51.100.0/24 subnet=true ttl=3600s")
+    assert std.text.contains(logs[2u64], "unban jail=sshd target=198.51.100.0/24")
+    assert std.text.contains(logs[3u64], "teardown table=clotwall")
+}
