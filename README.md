@@ -1,5 +1,7 @@
 # clotwall
 
+[![BloodPkg](https://bloodpkg.org/badge/tedin7/clotwall.svg)](https://bloodpkg.org/pkg/tedin7/clotwall/)
+
 A fast, memory-safe intrusion-prevention daemon written in Blood 0.0.19.
 
 `clotwall` is a drop-in successor to legacy Python `fail2ban` that reads systemd
