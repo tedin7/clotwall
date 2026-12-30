@@ -212,7 +212,7 @@ pub fn WebhookDispatcher.notify_ban(
     is_subnet_escalation: bool,
     trigger_count: u32,
     now_s: u64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     if w.url.len == 0u64 {
         return
     }

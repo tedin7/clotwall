@@ -272,7 +272,7 @@ priv fn apply_engine_actions(
     mut store: Store,
     mut webhook: WebhookDispatcher,
     now_s: u64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio, tls.Tls } {
     for i in 0u64..actions.len() {
         match actions[i] {
             cw_core.EngineAction.Ban { record } => {
@@ -343,7 +343,7 @@ priv fn run_daemon_loop(
     filter_names: Vec<str>,
     filters: Vec<cw_core.CompiledFilter>,
     start_s: u64,
-) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio, tls.Tls } {
     let last_expire_s: u64 = start_s
     let last_prune_s: u64 = start_s
     let running: bool = true
@@ -485,7 +485,7 @@ priv fn run_daemon_loop(
 /// Run the clotwall intrusion-prevention daemon loop until `SIGINT` or `SIGTERM`.
 pub fn run_daemon(
     cfg: cw_core.GlobalConfig,
-) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio, tls.Tls } {
     // Validate config and compile filters for all enabled jails before touching kernel/DB state.
     let val_errors: Vec<str> = cw_core.validate_config(cfg)
     if val_errors.len() > 0u64 {

@@ -1,6 +1,6 @@
 # clotwall
 
-A fast, memory-safe intrusion-prevention daemon written in Blood 0.0.19.
+A fast, memory-safe intrusion-prevention daemon written in Blood 0.0.28.
 
 `clotwall` is a drop-in successor to legacy Python `fail2ban` that reads systemd
 journal or log files, detects hostile traffic using linear-time DFA regexes, and

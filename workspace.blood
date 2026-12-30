@@ -1,24 +1,11 @@
 Workspace {
     members: [
-        "std",
-        "pkg/regex",
-        "pkg/bsqlite",
-        "pkg/toml",
-        "pkg/schedule",
-        "pkg/tls",
-        "pkg/tls/io",
-        "pkg/http",
-        "pkg/verify",
         "crates/core",
         "crates/runtime",
         "app",
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["cw_runtime", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["cw_runtime", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["clotwall", "cw_runtime"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }

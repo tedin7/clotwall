@@ -440,7 +440,7 @@ priv fn print_status_summary(body: str) needs { std.sys.Stdio } {
 }
 
 // Note: under systemd, SSH_CONNECTION/SSH_CLIENT are absent; configure ignoreip or Tailscale.
-priv fn cmd_daemon(opts: CliOpts, shadow_mode: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+priv fn cmd_daemon(opts: CliOpts, shadow_mode: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio, tls.Tls } {
     let cfg: cw_core.GlobalConfig = match load_and_override_config(opts, shadow_mode) {
         .Ok(c) => c,
         .Err(e) => {
@@ -604,7 +604,7 @@ priv fn cmd_check_config(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     0u8
 }
 
-priv fn run_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio, tls.Tls } {
     let opts: CliOpts = parse_args(args)
     if opts.parse_error.len > 0u64 {
         err_line("clotwall: ${opts.parse_error}")
@@ -662,6 +662,8 @@ pub fn main() -> u8 {
         std.sys.Random.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
         std.sys.SystemStdio,
+        tls.awslc.Sys,
+        tls.awslc.Live,
     } {
         std.sys.Process.ignore_sigpipe()
         let args: Vec<str> = std.os.args()
