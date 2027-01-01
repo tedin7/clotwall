@@ -1,14 +1,52 @@
-# clotwall
+<p align="center">
+  <a href="https://tedin7.github.io/clotwall/">
+    <img src="site/headline.png" alt="clotwall — Fast, memory-safe intrusion-prevention daemon written in Blood 0.0.28 — linear-time DFA regex successor to fail2ban with atomic kernel nftables interval sets." width="838">
+  </a>
+</p>
 
-[![CI](https://github.com/tedin7/clotwall/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/clotwall/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://tedin7.github.io/clotwall/"><strong>Live Site &amp; Interactive Demo</strong></a> &middot;
+  <a href="https://github.com/tedin7/clotwall/actions/workflows/ci.yml">CI</a> &middot;
+  <a href="docs/ROADMAP.md">Roadmap</a> &middot;
+  <a href="CONTRIBUTING.md">Contributing</a> &middot;
+  <a href="SECURITY.md">Security</a> &middot;
+  <a href="llms.txt">llms.txt</a>
+</p>
 
-[Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
+Fast, memory-safe intrusion-prevention daemon written in Blood 0.0.28 — linear-time DFA regex successor to fail2ban with atomic kernel nftables interval sets.
 
-A fast, memory-safe intrusion-prevention daemon written in Blood 0.0.28.
+## Install
 
-`clotwall` is a drop-in successor to legacy Python `fail2ban` that reads systemd
-journal or log files, detects hostile traffic using linear-time DFA regexes, and
-enforces host and subnet bans directly inside kernel `nftables` interval sets.
+```sh
+git clone https://github.com/tedin7/clotwall && cd clotwall && blood build --release
+```
+
+## You Need | You Write
+
+| You need | You write |
+| --- | --- |
+| Validate merged TOML + fail2ban `jail.local` | `clotwall check-config` |
+| Run read-only beside legacy fail2ban | `clotwall shadow && clotwall --addr 127.0.0.1:9192 status` |
+| Replay a DFA jail filter offline | `clotwall test-filter sshd /var/log/auth.log` |
+| Ban or unban a host/CIDR via loopback API | `clotwall ban sshd 203.0.113.42 3600` |
+| Verify linear-time ReDoS resistance | `clotwall bench-redos` |
+| Export Prometheus metrics | `clotwall metrics` |
+
+## Agent Skill
+
+```sh
+npx skills add tedin7/clotwall
+```
+
+## Help Build It
+
+Pick a scoped task from [open issues](https://github.com/tedin7/clotwall/issues) or paste into your coding agent:
+
+```text
+Clone https://github.com/tedin7/clotwall, read AGENTS.md and JOIN.md, pick an open issue, and run blood check --all-errors and BLOOD_NO_VERDICT_CACHE=1 blood test before opening a PR.
+```
+
+---
 
 ## Why clotwall over legacy fail2ban
 
