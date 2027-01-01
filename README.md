@@ -1,19 +1,37 @@
 <p align="center">
   <a href="https://tedin7.github.io/clotwall/">
-    <img src="site/headline.png" alt="clotwall — Fast, memory-safe intrusion-prevention daemon written in Blood 0.0.28 — linear-time DFA regex successor to fail2ban with atomic kernel nftables interval sets." width="838">
+    <img src="site/headline.png" alt="clotwall — Linear-time DFA intrusion-prevention daemon written in Blood 0.0.28 with atomic kernel nftables interval sets" width="800">
   </a>
 </p>
 
 <p align="center">
-  <a href="https://tedin7.github.io/clotwall/"><strong>Live Site &amp; Interactive Demo</strong></a> &middot;
+  <strong>2–5 MB RSS, linear-time DFA, atomic nftables.</strong><br>
+  Memory-safe intrusion-prevention daemon written in Blood 0.0.28 — drop-in successor to legacy Python <code>fail2ban</code>.
+</p>
+
+<p align="center">
+  <a href="https://tedin7.github.io/clotwall/"><strong>Live Site &amp; Demo</strong></a> &middot;
   <a href="https://github.com/tedin7/clotwall/actions/workflows/ci.yml">CI</a> &middot;
   <a href="docs/ROADMAP.md">Roadmap</a> &middot;
+  <a href="#limitations">Limitations</a> &middot;
   <a href="CONTRIBUTING.md">Contributing</a> &middot;
   <a href="SECURITY.md">Security</a> &middot;
   <a href="llms.txt">llms.txt</a>
 </p>
 
-Fast, memory-safe intrusion-prevention daemon written in Blood 0.0.28 — linear-time DFA regex successor to fail2ban with atomic kernel nftables interval sets.
+<p align="center">
+  <a href="https://github.com/tedin7/clotwall/actions/workflows/ci.yml"><img src="https://github.com/tedin7/clotwall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e.svg" alt="License: MIT"></a>
+  <a href="llms.txt"><img src="https://img.shields.io/badge/Blood-0.0.28-ef4444.svg" alt="Blood 0.0.28"></a>
+  <a href="https://github.com/tedin7/clotwall/issues"><img src="https://img.shields.io/github/issues/tedin7/clotwall" alt="Open issues"></a>
+</p>
+
+<p align="center">
+  <a href="https://tedin7.github.io/clotwall/"><picture><source srcset="site/demo.webp" type="image/webp"><img src="site/headline.png" width="800" alt="clotwall animated demo: sshd log line matched by linear-time DFA and enforced via nftables interval set"></picture></a>
+</p>
+
+> [!WARNING]
+> **Pre-1.0 (`v0.1.0`) notice:** Run `clotwall shadow` side-by-side with `fail2ban` to verify rule parity before switching enforcement. The repo ships a reproducible 1M-line corpus suite in `bench/`, but does not yet commit cross-language throughput result JSON. Built-in `blood lint` currently reports 53 pre-existing advice/warning findings (tracked in open issues; CI gates on `blood check --all-errors` and `BLOOD_NO_VERDICT_CACHE=1 blood test`).
 
 ## Install
 
@@ -48,7 +66,23 @@ Clone https://github.com/tedin7/clotwall, read AGENTS.md and JOIN.md, pick an op
 
 ---
 
+## Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/flow-dark.svg">
+    <img src="site/flow-light.svg" width="800" alt="Three-step clotwall pipeline: SSH and HTTP logs to pure cw_core linear-time DFA engine to atomic nftables and iptables interval sets">
+  </picture>
+</p>
+
 ## Why clotwall over legacy fail2ban
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/bench-dark.svg">
+    <img src="site/bench-light.svg" width="800" alt="Documented memory footprint (2-5 MB RSS vs 40-100+ MB Python fail2ban) and O(n) DFA / O(1) nftables properties">
+  </picture>
+</p>
 
 | Capability | legacy fail2ban | clotwall |
 |---|---|---|
@@ -125,6 +159,16 @@ clotwall [OPTIONS] <COMMAND> [ARGS...]
 ## Configuration
 
 See [clotwall.example.toml](clotwall.example.toml) for a documented template covering global guardrails, `nftables` settings, webhook alerts, Prometheus metrics, and per-jail escalation options.
+
+## Limitations
+
+What `clotwall` does **not** do today, and when to use an established alternative instead:
+
+- **Pre-1.0 ecosystem & smaller jail catalog:** `clotwall` is at `v0.1.0` with a focused set of built-in filters. If you need dozens of battle-tested, community-maintained service filters out of the box, use **[fail2ban](https://github.com/fail2ban/fail2ban)** (or run `clotwall shadow` first to validate parity).
+- **No distributed threat-intel mesh or WAF:** `clotwall` protects a single Linux host from log-based abuse. If you need collaborative IP reputation feeds, appsec/WAF rules, or multi-node bouncers, use **[CrowdSec](https://www.crowdsec.net/)**.
+- **No hot reload (`SIGHUP`) or firewall drift reconciliation yet:** Changing jail configs requires a daemon restart, and external `nftables` table flushes are not yet automatically reconciled (both are on [docs/ROADMAP.md](docs/ROADMAP.md)).
+- **No committed throughput benchmark JSON yet:** The `bench/` directory provides a reproducible 1M-line OpenSSH 9.8+ and ReDoS corpus suite, while README footprint numbers (`~2–5 MB RSS` vs `~40–100+ MB`) are typical documented ranges capped by `MemoryMax=64M` in systemd.
+- **53 pre-existing `blood lint` findings:** Tracked in open issues; CI enforces `blood check --all-errors` and `BLOOD_NO_VERDICT_CACHE=1 blood test` (57 rootless tests).
 
 ## Security & License
 

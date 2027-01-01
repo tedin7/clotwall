@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 320" width="800" height="320" role="img" aria-label="clotwall footprint and algorithmic complexity comparison against legacy fail2ban">
+  <title>clotwall Footprint &amp; Complexity vs Legacy fail2ban</title>
+  <rect width="800" height="320" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+  <text x="28" y="32" fill="#1f2328" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700">Footprint &amp; Worst-Case Complexity vs Legacy fail2ban</text>
+  <line x1="28" y1="46" x2="772" y2="46" stroke="#eaeef2" stroke-width="1"/>
+
+  <!-- Section A: RSS Footprint -->
+  <text x="28" y="70" fill="#15803d" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">DOCUMENTED DAEMON MEMORY FOOTPRINT (RSS, MB · README.md)</text>
+
+  <text x="28" y="100" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">legacy fail2ban (Python)</text>
+  <rect x="235" y="88" width="320" height="14" rx="3" fill="#eaeef2"/>
+  <rect x="342" y="88" width="160" height="14" rx="3" fill="#b91c1c" fill-opacity="0.85"/>
+  <rect x="502" y="88" width="53" height="14" rx="3" fill="#b91c1c" fill-opacity="0.25" stroke="#b91c1c" stroke-dasharray="3,2"/>
+  <text x="568" y="99" fill="#991b1b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">~40–100+ MB RSS</text>
+
+  <text x="28" y="128" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">clotwall MemoryMax cap</text>
+  <rect x="235" y="116" width="320" height="14" rx="3" fill="#eaeef2"/>
+  <rect x="235" y="116" width="171" height="14" rx="3" fill="#d97706" fill-opacity="0.35" stroke="#b45309" stroke-width="1"/>
+  <text x="568" y="127" fill="#92400e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">64 MB hard systemd cap</text>
+
+  <text x="28" y="156" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">clotwall typical (Blood)</text>
+  <rect x="235" y="144" width="320" height="14" rx="3" fill="#eaeef2"/>
+  <rect x="235" y="144" width="14" height="14" rx="3" fill="#15803d"/>
+  <text x="568" y="155" fill="#166534" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">~2–5 MB RSS</text>
+
+  <text x="235" y="176" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">0 MB</text>
+  <text x="395" y="176" text-anchor="middle" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">60 MB</text>
+  <text x="555" y="176" text-anchor="end" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">120 MB scale</text>
+
+  <!-- Section B: Structural Properties -->
+  <text x="28" y="206" fill="#b91c1c" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">ALGORITHMIC &amp; ENFORCEMENT GUARANTEES (NO INVENTED THROUGHPUT)</text>
+  <line x1="28" y1="214" x2="772" y2="214" stroke="#eaeef2" stroke-width="1"/>
+
+  <rect x="28" y="224" width="236" height="62" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="42" y="244" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">REGEX ENGINE</text>
+  <text x="42" y="263" fill="#15803d" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">O(n) DFA (ReDoS-free)</text>
+  <text x="42" y="278" fill="#57606a" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5">vs backtracking Python re</text>
+
+  <rect x="282" y="224" width="236" height="62" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="296" y="244" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">FIREWALL LOOKUP</text>
+  <text x="296" y="263" fill="#15803d" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">O(1) nftables set</text>
+  <text x="296" y="278" fill="#57606a" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5">atomic interval + timeout sets</text>
+
+  <rect x="536" y="224" width="236" height="62" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="550" y="244" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">CORE ISOLATION &amp; TESTS</text>
+  <text x="550" y="263" fill="#15803d" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">caps: [] · 57 tests</text>
+  <text x="550" y="278" fill="#57606a" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5">rootless Blood 0.0.28 suite</text>
+
+  <text x="28" y="306" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">Source: README.md &amp; docs/ROADMAP.md. Reproducible 1M-line corpus suite lives in bench/ (no committed results JSON yet).</text>
+</svg>
