@@ -1,0 +1,48 @@
+# clotwall
+
+> Fast, memory-safe intrusion-prevention daemon written in Blood — linear-time fail2ban successor with kernel `nftables` sets.
+
+## Workspace
+
+- Repo: https://github.com/tedin7/clotwall
+- Version: `0.1.0`
+- Members:
+  - `crates/core` (`cw_core`, `caps: []`): deps `regex`, `toml`
+  - `crates/runtime` (`cw_runtime`, `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`): deps `cw_core`, `bsqlite`, `http`, `tls`
+  - `app` (`clotwall`): deps `cw_core`, `cw_runtime`, `tls`, `tls.awslc` (`allow_ffi: true`)
+- License: MIT
+- Toolchain: Blood `0.0.28`
+
+## CLI
+
+- `clotwall daemon` — run enforcement daemon
+- `clotwall shadow` — read-only parity mode (`firewall = dryrun`, `127.0.0.1:9192`)
+- `clotwall status [--json]` / `metrics` — query live control API
+- `clotwall ban <jail> <ip-or-cidr> [duration_s]` / `unban <jail> <ip-or-cidr>`
+- `clotwall test-filter <jail> <log-file>` — replay jail filter offline
+- `clotwall check-config` — validate merged TOML + fail2ban INI config
+- `clotwall bench-redos` — run linear-time ReDoS & anti-IP-injection self-benchmark
+
+## Key Modules
+
+- `crates/core/engine.blood`: `Engine`, `record_failure`, `manual_ban`, `manual_unban`, `expire_due`, `snapshot`, `is_target_protected`
+- `crates/core/filters.blood`: `expand_host_macro`, `builtin_patterns`, `compile_filter_for_jail`, `match_line`
+- `crates/core/config.blood`: `parse_duration_s`, `apply_fail2ban_ini`, `apply_clotwall_toml`, `validate_config`
+- `crates/core/ip.blood`: `parse_ip_token`, `parse_cidr`, `subnet_of`, `is_tailscale`, `cidr_overlaps`
+- `crates/runtime/firewall.blood`: `Firewall`, `build_nft_init_script`, `build_nft_ban_script`, `build_nft_unban_script`
+- `crates/runtime/store.blood`: SQLite `Store` persistence
+- `crates/runtime/server.blood`: `/status`, `/metrics`, `/api/ban`, `/api/unban`
+
+## Development
+
+```sh
+blood check --all-errors
+BLOOD_NO_VERDICT_CACHE=1 blood test
+```
+
+## Docs
+
+- [JOIN.md](JOIN.md): coding-agent onboarding and contributor workflow
+- [docs/ROADMAP.md](docs/ROADMAP.md): current features and roadmap
+- [CONTRIBUTING.md](CONTRIBUTING.md): contribution guidelines and PR checklist
+- [README.md](README.md): fail2ban comparison, quick start, and CLI reference

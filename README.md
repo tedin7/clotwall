@@ -1,5 +1,9 @@
 # clotwall
 
+[![CI](https://github.com/tedin7/clotwall/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/clotwall/actions/workflows/ci.yml)
+
+[Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
+
 A fast, memory-safe intrusion-prevention daemon written in Blood 0.0.28.
 
 `clotwall` is a drop-in successor to legacy Python `fail2ban` that reads systemd
