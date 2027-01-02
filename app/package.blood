@@ -1,5 +1,6 @@
 Package {
     name: "clotwall"
+    version: "0.1.0"
     src: "."
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

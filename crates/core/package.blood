@@ -1,5 +1,6 @@
 Package {
     name: "cw_core"
+    version: "0.1.0"
     src: "."
     caps: []
     deps: [

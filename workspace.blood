@@ -4,6 +4,7 @@ Workspace {
         "crates/runtime",
         "app",
     ]
+    toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
